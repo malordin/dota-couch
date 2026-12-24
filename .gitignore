@@ -1,0 +1,14 @@
+.unslop-anything/
+.env
+*.dem
+*.ai
+*.report
+__pycache__/
+.ruff_cache/
+auth.json
+data/
+web/node_modules/
+web/.next/
+web/out/
+web/next-env.d.ts
+*.tsbuildinfo

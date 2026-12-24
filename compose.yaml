@@ -1,0 +1,36 @@
+name: dota-coach
+services:
+  coach:
+    build: .
+    ports:
+      - "${BIND_IP:-192.168.0.5}:${PORT:-8765}:8765"
+    environment:
+      HOST_IP: ${BIND_IP:-192.168.0.5}
+      HOST_PORT: ${PORT:-8765}
+      ALLOWED_NET: ${ALLOWED_NET:-192.168.0.0/24}
+      HOME: /tmp
+      DOTA_ACCOUNT_ID: ${DOTA_ACCOUNT_ID:?Задайте DOTA_ACCOUNT_ID в .env}
+    restart: unless-stopped
+    mem_limit: 2300m
+    cpus: 2
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    tmpfs:
+      - /tmp:size=96m,mode=1777,exec
+    volumes:
+      - replays:/data
+      - codex_login:/codex
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=3)"]
+      interval: 20s
+      timeout: 5s
+      retries: 3
+      start_period: 8s
+    logging:
+      options: {max-size: "5m", max-file: "3"}
+volumes:
+  codex_login:
+  replays:
+
+

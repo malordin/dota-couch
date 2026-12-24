@@ -1,0 +1,5 @@
+afcc882236e7b7edb0311c1ce7cf30b522f464aed37399b3905fbf93ca427b81 com/skadistats/clarity/5.1.0/clarity-5.1.0.jar
+7a17d3d97189482319a65337bf7e65ad3c2d8c6162d2c26115acb8419c497c8d com/skadistats/clarity-protobuf/7.1/clarity-protobuf-7.1.jar
+f31c20f5b06312f3d5e06e6160a32e274d819aa6cebf27528b26b6b5c0c1df19 it/unimi/dsi/fastutil-core/8.5.12/fastutil-core-8.5.12.jar
+7b751d952061954d5abfed7181c1f645d336091b679891591d63329c622eb832 org/slf4j/slf4j-api/2.0.17/slf4j-api-2.0.17.jar
+4c766cb3f855415ee734b2392949a0b6f12a60879334a74518deaf6270d32e36 org/xerial/snappy/snappy-java/1.1.10.7/snappy-java-1.1.10.7.jar

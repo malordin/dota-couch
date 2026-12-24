@@ -1,0 +1,3 @@
+export const MAP_TOWERS: [number, number, string][] = [[-3952,-6112,"tower3"],[-4640,-4144,"tower3"],[-6592,-3408,"tower3"],[-360,-6256,"tower2"],[4860,-6379,"tower1"],[-3008,-2744,"tower2"],[-6501,-872,"tower2"],[-6336,1856,"tower1"],[-5712,-4864,"tower4"],[4944,4776,"tower4"],[-128,6016,"tower2"],[-5275,6036,"tower1"],[2704,2272,"tower2"],[832,848,"tower1"],[6400,384,"tower2"],[6336,3032,"tower3"],[3552,5776,"tower3"],[4272,3759,"tower3"],[5280,4432,"tower4"],[-5392,-5192,"tower4"],[-1234,-1232,"tower1"],[6269,-2240,"tower1"]];
+export const MAP_FORTS: [number, number][] = [[5528,5000],[-5920,-5352]];
+export const MAP_ROSHAN: [number, number][] = [[2831,-2740],[-3194,2395]];
