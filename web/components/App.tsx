@@ -1,7 +1,8 @@
 "use client";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
-import { request, type Game, type Report, type Status } from "@/lib/api";
+import { request, type ChatMessage, type Game, type Report, type Status } from "@/lib/api";
+import Advice from "./Advice";
 import Coach from "./Coach";
 import { Help, Import, Profile, historyText } from "./Dialogs";
 import Economy from "./Economy";
@@ -34,6 +35,8 @@ export default function App() {
   const [view, setView] = useState<View>("analysis");
   const [scene, setScene] = useState<Scene>({ t: 0, n: 0 });
   const [status, setStatus] = useState<Status | null>(null);
+  const [advice, setAdvice] = useState<ChatMessage[]>([]);
+  const [autoReview, setAutoReview] = useState(0);
   const [toast, setToast] = useState<{ text: string; busy?: boolean } | null>(null);
   const [dialog, setDialog] = useState<"import" | "profile" | "help" | null>(null);
   const [coach, setCoach] = useState(false);
@@ -65,16 +68,22 @@ export default function App() {
     return list;
   };
 
-  const openGame = async (k: string, mode: "push" | "replace" | "none" = "push", initial = false) => {
+  const openGame = async (k: string, mode: "push" | "replace" | "none" = "push", initial = false, targetView?: View) => {
     setMenu(false);
     const n = ++turn.current;
     try {
-      const report = await request<Report>("/api/report?key=" + encodeURIComponent(k));
+      const [report, liveData] = await Promise.all([
+        request<Report>("/api/report?key=" + encodeURIComponent(k)),
+        request<{ messages: ChatMessage[] }>("/live/history?key=" + encodeURIComponent(k)).catch(() => ({ messages: [] })),
+      ]);
       if (n !== turn.current) return;
       const q = query();
-      const next = initial ? viewOf(q) : "analysis";
+      const picked = targetView ?? (initial ? viewOf(q) : "analysis");
+      const next: View = picked === "advice" && !liveData.messages.length ? "analysis" : picked;
       const t = initial && q.has("t") ? +q.get("t")! || 0 : startMoment(report);
       time.current = t;
+      setAdvice(liveData.messages);
+      setAutoReview(0);
       setMatch({ key: k, D: report });
       setView(next);
       setScene({ t, n: ++scenes.current });
@@ -324,6 +333,11 @@ export default function App() {
                 await openGame(k);
                 setCoach(true);
               }}
+              openAdvice={async (k) => {
+                setLive(false);
+                await library().catch(() => {});
+                await openGame(k, "push", false, "advice");
+              }}
             />
           ) : D ? (
             <>
@@ -333,6 +347,7 @@ export default function App() {
                 tab={tab}
                 ask={() => setCoach(true)}
                 other={games?.find((g) => g.key === key)?.other}
+                hasAdvice={advice.length > 0}
                 remove={remove}
               />
               <motion.div
@@ -361,10 +376,21 @@ export default function App() {
                     onTime={onTime}
                     help={() => setDialog("help")}
                     review={status?.ai?.state === "ready" ? status.ai.text : undefined}
+                    advice={advice}
                   />
                 )}
                 {view === "why" && <Economy key={key} k={key} D={D} open={open} />}
                 {view === "blame" && <Players key={key} k={key} D={D} open={open} review={(hero) => (add(D.id, hero), scrollTo(0, 0))} />}
+                {view === "advice" && (
+                  <Advice
+                    messages={advice}
+                    open={open}
+                    review={() => {
+                      setCoach(true);
+                      setAutoReview((n) => n + 1);
+                    }}
+                  />
+                )}
               </motion.div>
             </>
           ) : games && !games.length ? (
@@ -414,7 +440,12 @@ export default function App() {
               // From this width the map stays in sight next to the chat, so the answer can be read while watching.
               if (window.innerWidth < 1280) setCoach(false);
             }}
-            close={() => setCoach(false)}
+            close={() => {
+              setCoach(false);
+              setAutoReview(0);
+            }}
+            autoReview={autoReview}
+            onAutoReview={() => setAutoReview(0)}
           />
         )}
       </AnimatePresence>

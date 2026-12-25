@@ -152,7 +152,25 @@ export type Status = {
   };
 };
 
-export type ChatMessage = { role: "user" | "coach"; text: string; images?: number; auto?: boolean };
+export type ChatMessage = {
+  role: "user" | "coach";
+  text: string;
+  images?: number;
+  auto?: boolean;
+  clock?: number | null;
+  at?: number;
+  seen?: string;
+};
+
+export type LiveHistoryItem = {
+  match: string;
+  date: number;
+  hero: string | null;
+  unit: string | null;
+  won: boolean | null;
+  exchanges: number;
+  key: string | null;
+};
 
 /** What Dota itself reports about the player's own hero during a match. */
 export type LiveGame = {

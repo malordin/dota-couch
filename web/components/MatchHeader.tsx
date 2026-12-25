@@ -11,12 +11,21 @@ export const TABS = [
   ["watch", "Повтор"],
   ["why", "Экономика"],
   ["blame", "Игроки"],
+  ["advice", "Советы в игре"],
 ] as const;
 export type View = (typeof TABS)[number][0];
 
-type Props = { D: Report; view: View; tab: (v: View) => void; ask: () => void; other?: boolean; remove: () => void };
+type Props = {
+  D: Report;
+  view: View;
+  tab: (v: View) => void;
+  ask: () => void;
+  other?: boolean;
+  hasAdvice?: boolean;
+  remove: () => void;
+};
 
-export default function MatchHeader({ D, view, tab, ask, other, remove }: Props) {
+export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, remove }: Props) {
   const me = D.players[D.player];
   // Decoding the animated render costs frames, the replay map needs them more.
   const still = useReducedMotion() || view === "watch";
@@ -102,7 +111,7 @@ export default function MatchHeader({ D, view, tab, ask, other, remove }: Props)
 
       <div className="mt-4 flex items-center justify-between gap-3">
       <div role="tablist" className="flex w-fit max-w-full gap-1 overflow-x-auto rounded-2xl border border-line bg-side/80 p-1 backdrop-blur">
-        {TABS.map(([id, name]) => (
+        {TABS.filter(([id]) => id !== "advice" || hasAdvice).map(([id, name]) => (
           <button
             key={id}
             role="tab"

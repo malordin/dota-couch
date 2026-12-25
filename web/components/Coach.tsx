@@ -6,7 +6,7 @@ import { tm } from "@/lib/format";
 import Rich from "./Rich";
 import { Icon } from "./ui";
 
-const REVIEW = "Разбери эту катку: что я делал не так, и проверь свои советы по ходу игры, где ты был прав, а где нет.";
+export const REVIEW = "Разбери эту катку: что я делал не так, и проверь свои советы по ходу игры, где ты был прав, а где нет.";
 const IDEAS = ["Что мне тренировать после этой игры?", "Разбери мою самую дорогую смерть", "Где мы отдали преимущество?"];
 
 type Props = {
@@ -16,10 +16,13 @@ type Props = {
   time: () => number | undefined;
   open: (t: number) => void;
   close: () => void;
+  /** Non-zero when the Advice tab asks to send REVIEW right away. */
+  autoReview?: number;
+  onAutoReview?: () => void;
 };
 
 /** Chat about the current match. The server runs the pi agent with the match data and replay tools. */
-export default function Coach({ k, hero, time, open, close }: Props) {
+export default function Coach({ k, hero, time, open, close, autoReview = 0, onAutoReview }: Props) {
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   /** What was said while the match was running. */
   const [played, setPlayed] = useState<ChatMessage[]>([]);
@@ -31,6 +34,7 @@ export default function Coach({ k, hero, time, open, close }: Props) {
   const [tick, setTick] = useState(0);
   const end = useRef<HTMLDivElement>(null);
   const current = useRef(k);
+  const handledReview = useRef(0);
   current.current = k;
 
   useEffect(() => {
@@ -59,6 +63,17 @@ export default function Coach({ k, hero, time, open, close }: Props) {
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
   }, [messages, note, ready]);
+
+  useEffect(() => {
+    if (!autoReview) {
+      handledReview.current = 0;
+      return;
+    }
+    if (autoReview === handledReview.current || !ready || busy) return;
+    handledReview.current = autoReview;
+    onAutoReview?.();
+    send(REVIEW);
+  }, [autoReview, ready, busy]);
 
   const send = async (message: string) => {
     message = message.trim();
@@ -138,18 +153,6 @@ export default function Coach({ k, hero, time, open, close }: Props) {
               Проверить снова
             </button>
           </div>
-        )}
-        {played.length > 0 && (
-          <details className="card shrink-0 p-3 text-[14px]">
-            <summary className="font-semibold">Что было во время катки · вопросов: {played.filter((m) => m.role === "user").length}</summary>
-            <div className="mt-2 grid max-h-[45vh] gap-2 overflow-y-auto">
-              {played.map((m, i) => (
-                <p key={i} className={"whitespace-pre-wrap " + (m.role === "user" ? "font-semibold text-accent" : "text-dim")}>
-                  {m.role === "coach" ? <Rich text={m.text} /> : m.text}
-                </p>
-              ))}
-            </div>
-          </details>
         )}
         {ready && played.length > 0 && !busy && !messages.some((m) => m.text === REVIEW) && (
           <button className="btn btn-primary shrink-0" onClick={() => send(REVIEW)}>

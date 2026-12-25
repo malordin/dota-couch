@@ -1,16 +1,17 @@
 "use client";
 import { useReducedMotion } from "motion/react";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { request, type Report, type Window as ReplayWindow } from "@/lib/api";
+import { request, type ChatMessage, type Report, type Window as ReplayWindow } from "@/lib/api";
 import { isKeyCast, visibleCasts } from "@/lib/effects";
 import { episodeAt, episodes, outcome, type Episode } from "@/lib/episodes";
 import { deathsIn, dynamicView, framing, killText, moments, type CameraMode, type Moment } from "@/lib/fight";
 import { plural, portrait, tm } from "@/lib/format";
 import { MAP_IMAGE, between, drawMap } from "@/lib/map";
 import { STATES, buildEpisode, buttonIcon, control, hard, label, sample } from "@/lib/replay";
+import { AdviceNote } from "./Advice";
 import Episodes from "./Episodes";
 import FightReview from "./FightReview";
-import ReviewNote from "./ReviewNote";
+import ReviewNote, { hasReviewNote } from "./ReviewNote";
 import { Icon, Img } from "./ui";
 
 export type Scene = { t: number; until?: number; n: number };
@@ -23,6 +24,8 @@ type Props = {
   help: () => void;
   /** The stored review of the match, once there is one. */
   review?: string;
+  /** In-game advice from this match, if any. */
+  advice?: ChatMessage[];
 };
 
 /** How a death of the player went, counted on the server from the replay. */
@@ -108,7 +111,7 @@ function Summary({ k, D, fight, deaths, open }: { k: string; D: Report; fight?: 
   );
 }
 
-export default function Replay({ k, D, scene, open, onTime, help, review }: Props) {
+export default function Replay({ k, D, scene, open, onTime, help, review, advice }: Props) {
   const [win, setWin] = useState<ReplayWindow | null>(null);
   const [range, setRange] = useState({ startAt: 0, endAt: 0 });
   const [T, setT] = useState(scene.t);
@@ -196,12 +199,12 @@ export default function Replay({ k, D, scene, open, onTime, help, review }: Prop
   const episode = useMemo(() => (win ? buildEpisode(D, win, startAt, endAt) : null), [D, win, startAt, endAt]);
   const frame = useMemo(() => (win ? framing(D, win, startAt, endAt) : null), [D, win, startAt, endAt]);
   const casts = useMemo(
-    () => (win && frame ? visibleCasts(win, 0).filter((c) => frame.show.has(c[1]) || frame.show.has(c[3])) : []),
+    () => (win && frame ? visibleCasts(win, 0).filter((c) => frame.show.has(c[1])) : []),
     [win, frame],
   );
   const allRows = useMemo(
-    () => (episode ? moments(D, episode.steps, episode.bands, casts, startAt, endAt) : []),
-    [D, episode, casts, startAt, endAt],
+    () => (episode ? moments(D, episode.steps, episode.bands, casts, startAt, endAt, frame?.show, frame?.inFight) : []),
+    [D, episode, casts, startAt, endAt, frame],
   );
   const rows = useMemo(
     () => (logFilter === "all" ? allRows : allRows.filter((r) => r.kind !== "cast" || (r.key && isKeyCast(r.key)))),
@@ -363,6 +366,9 @@ export default function Replay({ k, D, scene, open, onTime, help, review }: Prop
             <Face D={D} slot={r.target} />
           </>
         )}
+        {r.outside && (
+          <span className="shrink-0 rounded bg-raised px-1.5 py-0.5 text-[11px] font-normal text-dim">в другом месте</span>
+        )}
       </span>
     </button>
   );
@@ -489,7 +495,11 @@ export default function Replay({ k, D, scene, open, onTime, help, review }: Prop
         </div>
 
         <div className="grid min-w-0 gap-3">
-          {review && <ReviewNote text={review} at={scene.t} until={scene.until} open={openEpisode} />}
+          {hasReviewNote(review, scene.t, scene.until) ? (
+            <ReviewNote text={review!} at={scene.t} until={scene.until} open={openEpisode} />
+          ) : (
+            <AdviceNote messages={advice} at={T} open={openEpisode} />
+          )}
           {ready && <Summary k={k} D={D} fight={episodeAt(fights, startAt, endAt)} deaths={deaths} open={openEpisode} />}
 
           <section className="card p-2" aria-label="Что произошло">

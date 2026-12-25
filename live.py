@@ -13,15 +13,17 @@ import chat
 import coach
 import dota
 import habits
-from replay import DATA, listed, store
+from replay import DATA, listed, own, store
 
 KEY = "live"
+MATCH_WINDOW = 600
+STALE_CHAT = 3 * 3600
 TOKEN_FILE = DATA / "gsi-token"
 # The last thing the game told us. Memory only: it is stale a minute after a restart anyway.
 game = {}
 # What happened in the current match, as the game told it. Kept on disk: a restart mid-game must not lose it.
 JOURNAL = DATA / "journal.json"
-journal = {"match": "", "events": []}
+journal = {"match": "", "events": [], "seen": 0.0}
 try:
     journal.update(json.loads(JOURNAL.read_text()))
 except (OSError, ValueError):
@@ -131,15 +133,57 @@ def button(name):
     return dota.cooldown(name) >= 30
 
 
+def valid_match(match):
+    s = str(match or "")
+    return s if s.isdigit() and s != "0" else ""
+
+
+def active_match(now=None):
+    """The match GSI reported recently enough (<= 10 min) to receive new questions."""
+    now = time.time() if now is None else now
+    m = valid_match(journal.get("match"))
+    seen = float(journal.get("seen") or 0)
+    return m if m and 0 <= now - seen <= MATCH_WINDOW else ""
+
+
+def maybe_reset(now=None):
+    """Starts a fresh live chat when another match starts or the chat went cold. Never while answering."""
+    if KEY in chat.running:
+        return False
+    msgs = chat.history(KEY)
+    if not msgs:
+        return False
+    now = time.time() if now is None else now
+    last_at = next((m["at"] for m in reversed(msgs) if isinstance(m.get("at"), (int, float))), None)
+    if last_at is not None and now - last_at > STALE_CHAT:
+        chat.reset(KEY)
+        return True
+    current_match = active_match(now)
+    chat_match = next((valid_match(m.get("match")) for m in reversed(msgs) if valid_match(m.get("match"))), "")
+    if current_match and chat_match and chat_match != current_match:
+        chat.reset(KEY)
+        return True
+    return False
+
+
 def archive(match, messages=()):
     """Everything said and seen in one match, kept for the review afterwards."""
-    if not match.isdigit() or match == "0":
+    m = valid_match(match)
+    now = int(time.time())
+    stamped = [{"at": now, **msg} if "at" not in msg else dict(msg) for msg in messages]
+    if not m:
+        if not stamped:
+            return
+        path = DATA / "unfiled.live"
+        kept = chat._read_live(path)
+        kept["messages"] += stamped
+        store(path, kept)
         return
-    path = DATA / f"{match}.live"
-    kept = json.loads(path.read_text()) if path.exists() else {"story": "", "messages": []}
-    if match == journal["match"]:
+    path = DATA / f"{m}.live"
+    kept = chat._read_live(path)
+    if m == journal["match"]:
         kept["story"] = story()
-    kept["messages"] += messages
+    kept["messages"] += stamped
     store(path, kept)
 
 
@@ -278,11 +322,17 @@ async def receive(req):
         return Response(status_code=403)
     # The conversation is only cleared by the button: it often starts at the draft, before the match id is known.
     state = summarize(data)
+    now = time.time()
     # A new match shows its number already at the draft, before there is a hero: forget the old story.
-    match = str((data.get("map") or {}).get("matchid", ""))
-    if match and match != journal["match"]:
-        journal.update(match=match, events=[])
-        recent.clear()
+    match = valid_match((data.get("map") or {}).get("matchid"))
+    if match:
+        if match != journal["match"]:
+            journal.update(match=match, events=[], seen=now)
+            recent.clear()
+            store(JOURNAL, journal)
+        else:
+            journal["seen"] = now
+        maybe_reset(now)
     died = False
     if state:
         before = game.get("state")
@@ -291,13 +341,13 @@ async def receive(req):
         if died:
             # One raw message per death, without the token: to check what this game client really sends.
             store(DATA / "gsi-sample.json", {k: v for k, v in data.items() if k != "auth"})
-    game.update(state=state, received=time.time())
+    game.update(state=state, received=now)
     if died and chat.ready():
-        waiting["death"] = time.time()
+        waiting["death"] = now
         wake()
     # The match is over: fetch it without being asked.
     over = (data.get("map") or {}).get("game_state") == "DOTA_GAMERULES_STATE_POST_GAME"
-    if over and match.isdigit() and match not in coach.pending:
+    if over and match and match not in coach.pending:
         coach.queue(int(match))
         coach.signal.set()
     return Response()
@@ -413,6 +463,7 @@ def report():
 
 async def talk(req):
     if req.method == "GET":
+        maybe_reset()
         state, age = current()
         return JSONResponse(
             {"ready": chat.ready(), "busy": KEY in chat.running, "messages": chat.history(KEY),
@@ -446,6 +497,7 @@ async def talk(req):
         return JSONResponse({"error": "Войди в ChatGPT из pi на сервере"}, 409)
     if chat.running:
         return JSONResponse({"error": "Тренер ещё отвечает на прошлый вопрос"}, 409)
+    maybe_reset()
     queue = asyncio.Queue()
     chat.running[KEY] = asyncio.create_task(converse(message or "Что делать дальше?", images, queue))
     return chat.stream(queue)
@@ -455,7 +507,13 @@ def converse(question, images, queue, prompt=None, thinking="medium", auto=False
     """One exchange of the live chat, ready to be run."""
     # Which match and which minute the question belongs to, as of the moment it was asked.
     state, age = current()
-    match, clock = journal["match"], state["clock"] if state and age < 45 else None
+    match = active_match()
+    clock = state["clock"] if match and state and age is not None and age < 45 else None
+
+    def save(pair):
+        asked = {k: v for k, v in pair[0].items() if k != "match"}
+        archive(match, [{**asked, "clock": clock}, pair[1]])
+
     return chat.answer(
         KEY, question, prompt or question, queue,
         guide=GUIDE,
@@ -468,8 +526,9 @@ def converse(question, images, queue, prompt=None, thinking="medium", auto=False
         ),
         images=images,
         look=look,
-        saved=lambda pair: archive(match, [{**pair[0], "clock": clock}, pair[1]]),
+        saved=save,
         auto=auto,
+        match=match,
     )
 
 
@@ -499,6 +558,7 @@ async def speak_up():
                 "если без проверки нельзя.)"
             )
         unasked.update(asking="Смотрю скрин" if frames else "Умер: думаю, что собрать", problem="")
+        maybe_reset()
         queue = asyncio.Queue()
         chat.running[KEY] = asyncio.create_task(
             converse(question, frames, queue, prompt, "medium" if frames else "low", auto=True)
@@ -586,6 +646,139 @@ async def art(req):
     return JSONResponse({"top": top}, headers={"Cache-Control": "max-age=86400"})
 
 
+def _listed_reports():
+    """Imported listed reports indexed by match id, preferring the player's own hero."""
+    found = {}
+    for file in DATA.glob("*.report"):
+        if not listed(file.stem):
+            continue
+        try:
+            d = json.loads(file.read_text())
+            mid = str(d["id"])
+            me = d["players"][d["player"]]
+            info = dict(
+                key=file.stem,
+                hero=me["hero"],
+                unit=me["unit"],
+                won=d["won"],
+                start=d.get("start") or 0,
+                duration=d.get("duration") or 0,
+                own=own(file.stem),
+            )
+        except (OSError, ValueError, KeyError, IndexError):
+            continue
+        if mid not in found or (info["own"] and not found[mid]["own"]):
+            found[mid] = info
+    return found
+
+
+def _exchanges(messages):
+    return len(chat._group_exchanges(messages))
+
+
+def _unfiled_leftovers(reports):
+    """Unfiled exchanges that do not fall into any imported match's time window."""
+    unfiled = chat._read_live(DATA / "unfiled.live")["messages"]
+    if not unfiled:
+        return []
+    windows = [
+        (r["start"] - 600, r["start"] + r["duration"] + 600)
+        for r in reports.values()
+        if isinstance(r["start"], (int, float)) and r["start"] > 0
+    ]
+    left = []
+    for group in chat._group_exchanges(unfiled):
+        at = chat._exchange_at(group)
+        if at is not None and any(lo <= at <= hi for lo, hi in windows):
+            continue
+        left.extend(group)
+    return left
+
+
+def history_list():
+    """Past games that have live advice, newest first."""
+    reports = _listed_reports()
+    seen_ids = set()
+    items = []
+
+    def add_item(mid, messages, fallback_time):
+        if not messages:
+            return
+        rep = reports.get(mid)
+        times = [m["at"] for m in messages if isinstance(m.get("at"), (int, float))]
+        date = int(rep["start"]) if rep and rep["start"] else (int(max(times)) if times else int(fallback_time))
+        items.append(
+            dict(
+                match=mid,
+                date=date,
+                hero=rep["hero"] if rep else None,
+                unit=rep["unit"] if rep else None,
+                won=rep["won"] if rep else None,
+                exchanges=_exchanges(messages),
+                key=rep["key"] if rep else None,
+            )
+        )
+
+    for file in DATA.glob("*.live"):
+        mid = valid_match(file.stem)
+        if not mid:
+            continue
+        seen_ids.add(mid)
+        rep = reports.get(mid)
+        messages = chat.played(rep["key"])["messages"] if rep else chat._read_live(file)["messages"]
+        add_item(mid, messages, file.stat().st_mtime)
+
+    for mid, rep in reports.items():
+        if mid in seen_ids:
+            continue
+        messages = chat.played(rep["key"])["messages"]
+        if messages:
+            add_item(mid, messages, rep["start"])
+
+    leftovers = _unfiled_leftovers(reports)
+    if leftovers:
+        times = [m["at"] for m in leftovers if isinstance(m.get("at"), (int, float))]
+        mtime = (DATA / "unfiled.live").stat().st_mtime if (DATA / "unfiled.live").exists() else time.time()
+        items.append(
+            dict(
+                match="unfiled",
+                date=int(max(times)) if times else int(mtime),
+                hero=None,
+                unit=None,
+                won=None,
+                exchanges=_exchanges(leftovers),
+                key=None,
+            )
+        )
+
+    items.sort(key=lambda x: x["date"], reverse=True)
+    return items
+
+
+async def history_route(req):
+    key = req.query_params.get("key", "")
+    match = req.query_params.get("match", "")
+    if key:
+        if not chat.key_ok(key):
+            return JSONResponse({"error": "Матч не найден"}, 400)
+        data = await run_in_threadpool(chat.played, key)
+        return JSONResponse({"messages": data["messages"]}, headers={"Cache-Control": "no-store"})
+    if match:
+        if match == "unfiled":
+            messages = await run_in_threadpool(lambda: _unfiled_leftovers(_listed_reports()))
+            return JSONResponse({"messages": messages}, headers={"Cache-Control": "no-store"})
+        mid = valid_match(match)
+        if not mid:
+            return JSONResponse({"error": "Неверный ID матча"}, 400)
+
+        def load_match():
+            rep = _listed_reports().get(mid)
+            return chat.played(rep["key"])["messages"] if rep else chat._read_live(DATA / f"{mid}.live")["messages"]
+
+        return JSONResponse({"messages": await run_in_threadpool(load_match)}, headers={"Cache-Control": "no-store"})
+    return JSONResponse(await run_in_threadpool(history_list), headers={"Cache-Control": "no-store"})
+
+
 async def names(req):
     return JSONResponse(await run_in_threadpool(dota.names), headers={"Cache-Control": "max-age=3600"})
 
@@ -596,6 +789,7 @@ def install(app):
     threading.Thread(target=reference, daemon=True).start()
     app.router.routes[:0] = [
         Route("/live/names", names),
+        Route("/live/history", history_route),
         Route("/art", art),
         Route("/gsi", receive, methods=["POST"]),
         Route("/live/config", config),

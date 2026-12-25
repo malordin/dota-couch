@@ -1,8 +1,8 @@
 "use client";
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
-import { ask, request, type ChatMessage, type LiveGame, type LiveState } from "@/lib/api";
-import { fmt, portrait, tm } from "@/lib/format";
+import { ask, request, type ChatMessage, type LiveGame, type LiveHistoryItem, type LiveState } from "@/lib/api";
+import { dateOf, fmt, plural, portrait, tm } from "@/lib/format";
 import Rich from "./Rich";
 import { Icon, Img } from "./ui";
 
@@ -29,42 +29,50 @@ async function shrink(file: File) {
   return canvas.toDataURL("image/jpeg", 0.92);
 }
 
-/** The coach's three headed blocks as cards; anything else stays plain text. */
-function Answer({ text, big }: { text: string; big?: boolean }) {
-  const parts = text.split(/^\s*(ВИЖУ|СЕЙЧАС|НЕ БРАТЬ|БРАТЬ|ПЛАН НА ИГРУ|КУПИТЬ|СЛЕДУЮЩИЕ 5 МИНУТ|ОПАСАЙСЯ)\s*:\s*/m);
-  if (parts.length < 3)
+const BLOCK_RE = /^\s*(ВИЖУ|СЕЙЧАС|НЕ БРАТЬ|БРАТЬ|ПЛАН НА ИГРУ|КУПИТЬ|СЛЕДУЮЩИЕ 5 МИНУТ|ОПАСАЙСЯ)\s*:\s*/m;
+
+export function parseBlocks(text: string) {
+  const parts = text.split(BLOCK_RE);
+  if (parts.length < 3) return { lead: "", blocks: [] as { head: string; title: string; color: string; text: string }[] };
+  const blocks = BLOCKS.flatMap(([head, title, color]) => {
+    const at = parts.indexOf(head);
+    return at >= 0 ? [{ head, title, color, text: parts[at + 1].trim() }] : [];
+  });
+  return { lead: parts[0].trim(), blocks };
+}
+
+/** The coach's headed blocks as coloured cards; anything else stays plain text. */
+export function Answer({ text, big, open }: { text: string; big?: boolean; open?: (t: number) => void }) {
+  const { lead, blocks } = parseBlocks(text);
+  if (!blocks.length)
     return (
-      <p className={"card p-4 whitespace-pre-wrap " + (big ? "text-[17px]" : "text-[14px]")}>
-        <Rich text={text} />
+      <p className={"card p-4 whitespace-pre-wrap [overflow-wrap:anywhere] " + (big ? "text-[17px]" : "text-[14px]")}>
+        <Rich text={text} open={open} />
       </p>
     );
   return (
     <div className="grid gap-2">
-      {parts[0].trim() && (
-        <p className="px-1 whitespace-pre-wrap">
-          <Rich text={parts[0].trim()} />
+      {lead && (
+        <p className="px-1 whitespace-pre-wrap [overflow-wrap:anywhere]">
+          <Rich text={lead} open={open} />
         </p>
       )}
-      {BLOCKS.map(([head, title, color]) => {
-        const at = parts.indexOf(head);
-        if (at < 0) return null;
-        return (
-          <motion.section
-            key={head}
-            initial={{ opacity: 0, x: -12 }}
-            animate={{ opacity: 1, x: 0 }}
-            className="card border-l-4 px-4 py-3"
-            style={{ borderLeftColor: color }}
-          >
-            <h3 className="text-[13px] font-bold uppercase" style={{ color }}>
-              {title}
-            </h3>
-            <p className={"whitespace-pre-wrap " + (big ? "text-[18px] leading-relaxed" : "text-[14px]")}>
-              <Rich text={parts[at + 1].trim()} />
-            </p>
-          </motion.section>
-        );
-      })}
+      {blocks.map(({ head, title, color, text: body }) => (
+        <motion.section
+          key={head}
+          initial={{ opacity: 0, x: -12 }}
+          animate={{ opacity: 1, x: 0 }}
+          className="card border-l-4 px-4 py-3"
+          style={{ borderLeftColor: color }}
+        >
+          <h3 className="text-[13px] font-bold uppercase" style={{ color }}>
+            {title}
+          </h3>
+          <p className={"whitespace-pre-wrap [overflow-wrap:anywhere] " + (big ? "text-[18px] leading-relaxed" : "text-[14px]")}>
+            <Rich text={body} open={open} />
+          </p>
+        </motion.section>
+      ))}
     </div>
   );
 }
@@ -116,9 +124,26 @@ function Known({ game }: { game: LiveGame }) {
   );
 }
 
-export default function Live({ review }: { review: (key: string) => void }) {
+export function groupExchanges(messages: ChatMessage[]) {
+  const out: { question: ChatMessage; answer?: ChatMessage }[] = [];
+  for (const m of messages) {
+    if (m.role === "user" || !out.length) out.push({ question: m });
+    else out[out.length - 1].answer = m;
+  }
+  return out;
+}
+
+export function questionLabel(q: ChatMessage) {
+  if (q.text.startsWith("Я умер")) return "Ты умер";
+  return q.text + (q.images ? ` · скринов: ${q.images}` : "");
+}
+
+export default function Live({ review, openAdvice }: { review: (key: string) => void; openAdvice: (key: string) => void }) {
   const [state, setState] = useState<LiveState | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [history, setHistory] = useState<LiveHistoryItem[]>([]);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const [loaded, setLoaded] = useState<Record<string, ChatMessage[]>>({});
   const [shots, setShots] = useState<string[]>([]);
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
@@ -130,6 +155,11 @@ export default function Live({ review }: { review: (key: string) => void }) {
 
   const say = (words: string) => speechSynthesis.speak(Object.assign(new SpeechSynthesisUtterance(words), { lang: "ru-RU" }));
 
+  const loadHistory = () =>
+    request<LiveHistoryItem[]>("/live/history")
+      .then(setHistory)
+      .catch(() => {});
+
   const refresh = async () => {
     const next = await request<LiveState>("/live/chat");
     setState(next);
@@ -137,10 +167,21 @@ export default function Live({ review }: { review: (key: string) => void }) {
   };
   useEffect(() => {
     refresh().catch((e) => setError(e.message));
+    loadHistory();
     // With the voice on the player is in the game and the tab is out of sight: keep asking.
     const timer = setInterval(() => (voice || !document.hidden) && refresh().catch(() => {}), 3000);
     return () => clearInterval(timer);
   }, [voice]);
+
+  const togglePast = async (item: LiveHistoryItem) => {
+    if (item.key) return openAdvice(item.key);
+    if (expanded === item.match) return setExpanded(null);
+    setExpanded(item.match);
+    if (!loaded[item.match]) {
+      const r = await request<{ messages: ChatMessage[] }>("/live/history?match=" + encodeURIComponent(item.match)).catch(() => ({ messages: [] }));
+      setLoaded((prev) => ({ ...prev, [item.match]: r.messages }));
+    }
+  };
   useEffect(() => {
     if (voice && state?.alert) say(state.alert.text);
   }, [state?.alert?.id]);
@@ -197,6 +238,7 @@ export default function Live({ review }: { review: (key: string) => void }) {
     setBusy(false);
     setLooking(false);
     refresh().catch(() => {});
+    loadHistory();
   };
 
   const reset = async () => {
@@ -413,6 +455,64 @@ export default function Live({ review }: { review: (key: string) => void }) {
                 </div>
               ))}
               <p className="text-[12px] text-dim">Посчитано по повторам. Тренер напомнит о них по ходу игры.</p>
+            </section>
+          )}
+
+          {history.length > 0 && (
+            <section id="past-games" className="card grid min-w-0 gap-2 p-4">
+              <h2 className="font-semibold">Прошлые катки</h2>
+              <div className="grid gap-1.5">
+                {history.map((item) => {
+                  const isOpen = expanded === item.match;
+                  const ex = isOpen ? groupExchanges(loaded[item.match] ?? []) : [];
+                  return (
+                    <div key={item.match} className="min-w-0 rounded-xl bg-raised/70">
+                      <button
+                        type="button"
+                        onClick={() => togglePast(item)}
+                        className="flex w-full min-w-0 items-center gap-2.5 rounded-xl px-3 py-2 text-left transition-colors hover:bg-raised"
+                      >
+                        {item.unit && (
+                          <Img src={portrait(item.unit)} className="h-8 w-12 shrink-0 rounded-md object-cover" />
+                        )}
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-[14px] font-semibold">
+                            {item.hero ?? (item.match === "unfiled" ? "Без номера матча" : "Матч № " + item.match)}
+                          </div>
+                          <div className="text-[12px] text-dim">
+                            {dateOf(item.date, false)} · {item.exchanges}{" "}
+                            {plural(item.exchanges, "совет", "совета", "советов")}
+                          </div>
+                        </div>
+                        <span className="shrink-0 text-[12px] font-semibold text-accent">
+                          {item.key ? "Открыть" : isOpen ? "Скрыть" : "Показать"}
+                        </span>
+                      </button>
+                      {isOpen && (
+                        <div className="grid gap-3 border-t border-line px-3 py-3">
+                          {!loaded[item.match] ? (
+                            <div className="skeleton h-10" />
+                          ) : (
+                            ex.map(({ question, answer }, i) => (
+                              <div key={i} className="grid min-w-0 gap-1.5">
+                                <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                                  <span className="rounded bg-card px-1.5 py-0.5 font-mono text-[12px] text-dim">
+                                    {question.clock != null && question.clock >= 0 ? tm(question.clock) : "Пики"}
+                                  </span>
+                                  <span className={question.text.startsWith("Я умер") ? "font-semibold text-bad" : "font-medium"}>
+                                    {questionLabel(question)}
+                                  </span>
+                                </div>
+                                {answer && <Answer text={answer.text} />}
+                              </div>
+                            ))
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             </section>
           )}
 

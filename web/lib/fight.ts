@@ -7,6 +7,10 @@ import { label, sample, type Band, type Step } from "./replay";
 
 /** How close to a death a hero has to be to count as taking part, in world units. */
 const NEAR = 1500;
+/** Deaths within this distance chain into one skirmish. */
+const GROUP_R = 3000;
+/** How close the player must be to a skirmish to treat it as theirs. */
+const PLAYER_NEAR = 2500;
 
 const at = (W: Window, t: number) => W.frames[sample(W.frames, t)];
 const distance = (a: { 0: number; 1: number }, b: { 0: number; 1: number }) => Math.hypot(a[0] - b[0], a[1] - b[1]);
@@ -17,6 +21,8 @@ export const deathsIn = (D: Report, from: number, to: number) =>
     .filter((d) => d.t >= from && d.t <= to)
     .sort((a, b) => a.t - b.t);
 
+export const deathKey = (d: { t: number; slot: number }) => `${d.t}:${d.slot}`;
+
 /** A death in words: who killed whom, from the player's side. */
 export function killText(D: Report, d: { slot: number; killer: string }) {
   if (d.slot === D.player) return d.killer + " убил тебя";
@@ -24,7 +30,7 @@ export function killText(D: Report, d: { slot: number; killer: string }) {
 }
 
 export type CameraMode = "fight" | "me" | "all";
-export type Framing = { show: Set<number>; view: [number, number, number, number] };
+export type Framing = { show: Set<number>; view: [number, number, number, number]; inFight: Set<string> };
 
 /** World bounds matching the 4096x4096 patch 7.42 map.webp. */
 export const MAP_BOUNDS = { x0: -10014, x1: 9984, y0: -10748, y1: 10102 };
@@ -36,10 +42,69 @@ export function framing(D: Report, W: Window, from: number, to: number): Framing
     const q = at(W, t).units[slot];
     return [q[1], q[2]];
   };
-  const anchors = deaths.length
-    ? deaths.map((d) => ({ t: d.t, pos: place(d.t - 0.5, d.slot) }))
+
+  // Group deaths in the window by location (connected components within GROUP_R).
+  const located = deaths.map((d) => ({ ...d, pos: place(d.t - 0.5, d.slot) }));
+  const visited = new Set<number>();
+  const groups: (typeof located)[] = [];
+  for (let i = 0; i < located.length; i++) {
+    if (visited.has(i)) continue;
+    const group: typeof located = [];
+    const queue = [i];
+    visited.add(i);
+    while (queue.length) {
+      const idx = queue.shift()!;
+      group.push(located[idx]);
+      for (let j = 0; j < located.length; j++) {
+        if (!visited.has(j) && distance(located[idx].pos, located[j].pos) <= GROUP_R) {
+          visited.add(j);
+          queue.push(j);
+        }
+      }
+    }
+    groups.push(group);
+  }
+
+  const myHero = D.players[D.player].hero;
+  const mine = (d: (typeof located)[number]) => d.slot === D.player || d.killer === myHero;
+  const playerDist = (d: (typeof located)[number]) => (d.slot === D.player ? 0 : distance(place(d.t - 0.5, D.player), d.pos));
+
+  let fightDeaths: typeof located = [];
+  let anchorDeaths: typeof located = [];
+  if (groups.length) {
+    const scored = groups.map((g) => ({ g, dist: Math.min(...g.map(playerDist)) }));
+    const nearGroups = scored.filter((x) => x.dist <= PLAYER_NEAR).flatMap((x) => x.g);
+    const mineDeaths = located.filter(mine);
+    if (nearGroups.length || mineDeaths.length) {
+      const seen = new Set<string>();
+      for (const d of [...nearGroups, ...mineDeaths]) {
+        const k = deathKey(d);
+        if (!seen.has(k)) {
+          seen.add(k);
+          fightDeaths.push(d);
+        }
+      }
+      // Distant global kills stay in the fight list without pulling the camera box across the map.
+      const nearSet = new Set(nearGroups.map(deathKey));
+      anchorDeaths = fightDeaths.filter((d) => nearSet.has(deathKey(d)) || playerDist(d) <= PLAYER_NEAR);
+    } else {
+      scored.sort((a, b) => b.g.length - a.g.length || a.dist - b.dist);
+      fightDeaths = scored[0].g;
+      anchorDeaths = fightDeaths;
+    }
+  }
+  const inFight = new Set(fightDeaths.map(deathKey));
+
+  const anchors = anchorDeaths.length
+    ? anchorDeaths.map((d) => ({ t: d.t, pos: d.pos }))
     : W.frames.filter((f, i) => f.t >= from && f.t <= to && i % 30 === 0).map((f) => ({ t: f.t, pos: place(f.t, D.player) }));
-  const show = new Set([D.player, ...deaths.map((d) => d.slot)]);
+
+  const show = new Set<number>([D.player, ...fightDeaths.map((d) => d.slot)]);
+  for (const d of fightDeaths) {
+    const killer = D.players.findIndex((p) => p.hero === d.killer);
+    if (killer >= 0) show.add(killer);
+  }
+
   const points: [number, number][] = anchors.map((a) => a.pos);
   for (const f of W.frames) {
     if (f.t < from - 2 || f.t > to) continue;
@@ -52,8 +117,8 @@ export function framing(D: Report, W: Window, from: number, to: number): Framing
       } else if (i === D.player && anchors.some((a) => distance(a.pos, here) < NEAR * 2)) points.push(here);
     });
   }
-  // Whoever hit the player or a hero who died takes part too, however far they stand.
-  const core = new Set([D.player, ...deaths.map((d) => d.slot)]);
+  // Whoever traded damage with the player or a victim of this fight takes part too, without stretching the camera box.
+  const core = new Set<number>([D.player, ...fightDeaths.map((d) => d.slot)]);
   const slot = slots(D);
   for (const [t, attacker, victim] of blows(W)) {
     const i = slot.get(attacker);
@@ -72,7 +137,7 @@ export function framing(D: Report, W: Window, from: number, to: number): Framing
   };
   const [x0, x1] = side(xs);
   const [y0, y1] = side(ys);
-  return { show, view: [x0, y0, x1, y1] };
+  return { show, view: [x0, y0, x1, y1], inFight };
 }
 
 /** Smoothly follows the live action so long fights moving across the map stay in frame. */
@@ -104,22 +169,27 @@ export function dynamicView(
   const me = cur.units[D.player];
   if (mode === "me" && me) return fit(me[1], me[2], 1900, 1450);
 
-  // Pick the densest cluster of living participating heroes (excluding lone heroes far across the map).
+  // Pick the cluster of living participating heroes: prefer the living player's cluster when >= 2 heroes are in it.
   const alive = [...show]
     .map((i) => ({ i, q: cur.units[i] }))
     .filter((x) => x.q && !x.q[6]);
   if (!alive.length) return me ? fit(me[1], me[2], 1950, 1450) : [MAP_BOUNDS.x0, MAP_BOUNDS.y0, MAP_BOUNDS.x1, MAP_BOUNDS.y1];
 
   const CLUSTER_R = 2300;
+  const clusters = alive.map((seed) => alive.filter((o) => Math.hypot(o.q[1] - seed.q[1], o.q[2] - seed.q[2]) <= CLUSTER_R));
+  const withPlayer = clusters.filter((g) => g.length >= 2 && g.some((o) => o.i === D.player));
   let bestCluster = alive;
-  let bestScore = -1;
-  for (const seed of alive) {
-    const group = alive.filter((o) => Math.hypot(o.q[1] - seed.q[1], o.q[2] - seed.q[2]) <= CLUSTER_R);
-    // Prefer the cluster containing the most heroes, breaking ties in favor of the player's cluster.
-    const score = group.length * 10 + (group.some((o) => o.i === D.player) ? 3 : 0);
-    if (score > bestScore) {
-      bestScore = score;
-      bestCluster = group;
+  if (withPlayer.length) {
+    withPlayer.sort((a, b) => b.length - a.length);
+    bestCluster = withPlayer[0];
+  } else {
+    let bestScore = -1;
+    for (const group of clusters) {
+      const score = group.length * 10 + (group.some((o) => o.i === D.player) ? 3 : 0);
+      if (score > bestScore) {
+        bestScore = score;
+        bestCluster = group;
+      }
     }
   }
   const clusterIds = new Set(bestCluster.map((x) => x.i));
@@ -131,8 +201,6 @@ export function dynamicView(
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
-  let sumX = 0;
-  let sumY = 0;
   let count = 0;
   const cx0 = bestCluster.reduce((a, x) => a + x.q[1], 0) / bestCluster.length;
   const cy0 = bestCluster.reduce((a, x) => a + x.q[2], 0) / bestCluster.length;
@@ -146,8 +214,6 @@ export function dynamicView(
       maxX = Math.max(maxX, q[1]);
       minY = Math.min(minY, q[2]);
       maxY = Math.max(maxY, q[2]);
-      sumX += q[1];
-      sumY += q[2];
       count++;
     }
   }
@@ -165,12 +231,22 @@ export type Moment = {
   key?: string;
   icon?: string;
   target?: number;
+  outside?: boolean;
 };
 
 /** The episode as a short list: who pressed what, who died, what stopped the player. */
-export function moments(D: Report, steps: Step[], bands: Band[], casts: Cast[], from: number, to: number): Moment[] {
+export function moments(
+  D: Report,
+  steps: Step[],
+  bands: Band[],
+  casts: Cast[],
+  from: number,
+  to: number,
+  show?: Set<number>,
+  inFight?: Set<string>,
+): Moment[] {
   const list: Moment[] = casts
-    .filter((c) => c[0] >= from - 3 && c[0] <= to)
+    .filter((c) => c[0] >= from - 3 && c[0] <= to && (!show || show.has(c[1])))
     .map(([t, who, key, target]) => ({
       t,
       kind: "cast",
@@ -183,7 +259,15 @@ export function moments(D: Report, steps: Step[], bands: Band[], casts: Cast[], 
   for (const d of deathsIn(D, from, to)) {
     // The row reads "killer: killed whom → victim".
     const by = D.players.findIndex((p) => p.hero === d.killer);
-    list.push({ t: d.t, kind: "death", who: by < 0 ? d.slot : by, target: by < 0 ? undefined : d.slot, text: killText(D, d) });
+    const outside = Boolean(inFight && inFight.size > 0 && !inFight.has(deathKey(d)));
+    list.push({
+      t: d.t,
+      kind: "death",
+      who: by < 0 ? d.slot : by,
+      target: by < 0 ? undefined : d.slot,
+      text: killText(D, d),
+      ...(outside ? { outside: true } : {}),
+    });
   }
   for (const b of bands)
     if (b.name !== "Мёртв")

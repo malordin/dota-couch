@@ -35,8 +35,10 @@ export default function Review({ D, status, open, analyze, settings }: Props) {
     ["Участие в убийствах", <CountUp key="s" value={share} suffix="%" />],
   ] as const;
 
+  const extra = review ? review.paragraphs.slice(1) : [];
+
   return (
-    <motion.div variants={stagger} initial="hidden" animate="shown" className="grid gap-4">
+    <motion.div variants={stagger} initial="hidden" animate="shown" className="grid max-w-[960px] gap-4">
       <div className="grid grid-cols-2 gap-3 lg:grid-cols-4">
         {tiles.map(([name, value]) => (
           <motion.div variants={item} key={name} className="card px-4 py-3">
@@ -64,33 +66,39 @@ export default function Review({ D, status, open, analyze, settings }: Props) {
         </div>
       )}
 
-      <div className="grid items-start gap-4 xl:grid-cols-[1.35fr_1fr]">
-        <div className="grid min-w-0 gap-4">
-        <motion.section variants={item} className="card p-5">
-          <h2 className="mb-3 font-semibold">Преимущество по золоту</h2>
-          <GoldChart D={D} open={open} marks={review?.moments.map((m) => m.from)} />
-          {review?.paragraphs[0] && (
-            <p className="mt-4 border-t border-line pt-4 text-[18px] leading-relaxed">
-              <Timed text={review.paragraphs[0]} open={open} />
-            </p>
-          )}
+      {review?.paragraphs[0] && (
+        <motion.section
+          variants={item}
+          className="card border-l-4 p-5"
+          style={{ borderLeftColor: D.won ? "var(--good)" : "var(--bad)" }}
+        >
+          <h2 className={"mb-2 font-semibold " + (D.won ? "text-good" : "text-bad")}>
+            {D.won ? "Почему выиграли" : "Почему проиграли"}
+          </h2>
+          <p className="max-w-[74ch] text-[17px] leading-relaxed">
+            <Timed text={review.paragraphs[0]} open={open} />
+          </p>
         </motion.section>
-          {review && review.paragraphs.length > 1 && (
-            <motion.section variants={item} className="card grid gap-3 p-5">
-              <h2 className="font-semibold">Как прошла игра</h2>
-              {review.paragraphs.slice(1).map((p) => (
-                <p key={p} className="max-w-[72ch]">
-                  <Timed text={p} open={open} />
-                </p>
-              ))}
-            </motion.section>
-          )}
-        </div>
+      )}
 
-        <div className="grid min-w-0 gap-4">
-        {review ? (
+      <motion.section variants={item} className="card p-5">
+        <h2 className="mb-3 font-semibold">Преимущество по золоту</h2>
+        <GoldChart D={D} open={open} marks={review?.moments.map((m) => m.from)} />
+      </motion.section>
+
+      {review ? (
+        <>
           <motion.section variants={item} className="card p-5">
-            <h2 className="mb-1 font-semibold">Что пересмотреть</h2>
+            <h2 className="mb-2 font-semibold">Как шла игра</h2>
+            {extra.length > 0 && (
+              <div className="mb-3 grid gap-2.5 border-b border-line pb-3">
+                {extra.map((p, i) => (
+                  <p key={i} className="max-w-[74ch] text-[15px] leading-relaxed">
+                    <Timed text={p} open={open} />
+                  </p>
+                ))}
+              </div>
+            )}
             <motion.div variants={stagger}>
               {review.moments.map((m) => (
                 <motion.article variants={item} key={m.range} className="moment border-t border-line py-3 first:border-0">
@@ -104,10 +112,14 @@ export default function Review({ D, status, open, analyze, settings }: Props) {
                     </span>
                     {m.range}
                   </button>
-                  <p className="text-[15px] text-dim">{m.text}</p>
+                  <p className="max-w-[74ch] text-[15px] leading-relaxed text-dim">
+                    <Timed text={m.text} open={open} />
+                  </p>
                 </motion.article>
               ))}
-              {!review.moments.length && <p className="py-3 text-dim">В разборе нет эпизодов с таймингами.</p>}
+              {!review.moments.length && !extra.length && (
+                <p className="py-3 text-dim">В разборе нет эпизодов с таймингами.</p>
+              )}
             </motion.div>
             {ai?.failed && <p className="mt-2 text-[13px] text-bad">Новый разбор не получился, это прежний.</p>}
             <button
@@ -119,44 +131,47 @@ export default function Review({ D, status, open, analyze, settings }: Props) {
               Разобрать заново
             </button>
           </motion.section>
-        ) : (
-          <motion.section variants={item} className="card p-5" aria-live="polite">
-            <h2 className="mb-2 font-semibold">Разбор с ChatGPT</h2>
-            {!ai ? (
-              <div className="grid gap-2">
-                <div className="skeleton h-4" />
-                <div className="skeleton h-4 w-2/3" />
-              </div>
-            ) : ai.state === "running" || ai.state === "queued" ? (
-              <p className="flex items-center gap-3">
-                <span className="spinner" /> Разбираю игру. Страницу можно закрыть, результат сохранится.
-              </p>
-            ) : (
-              <>
-                <p className="mb-4 text-dim">
-                  {ai.text ||
-                    "Где ты мог выйти из драки? Когда ещё можно было нажать защиту? Проверь ключевые моменты по повтору."}
-                </p>
-                <button className="btn btn-primary" onClick={status?.device.state === "ready" ? analyze : settings}>
-                  {status?.device.state === "ready" ? "Разобрать игру" : "Подключить ChatGPT"}
-                </button>
-                <p className="mt-3 text-[13px] text-dim">
-                  В Codex уйдут статистика и данные до четырёх эпизодов. Сам повтор останется на сервере.
-                </p>
-              </>
-            )}
-          </motion.section>
-        )}
-          {review?.exercise && (
-            <motion.section variants={item} className="card border-transparent bg-[linear-gradient(140deg,var(--accent-soft),transparent_70%)] p-5 ring-1 ring-accent/40">
+
+          {review.exercise && (
+            <motion.section
+              variants={item}
+              className="card border-transparent bg-[linear-gradient(140deg,var(--accent-soft),transparent_70%)] p-5 ring-1 ring-accent/40"
+            >
               <h2 className="mb-2 font-semibold text-accent">На следующую игру</h2>
-              <p>
+              <p className="max-w-[74ch] leading-relaxed">
                 <Timed text={review.exercise} open={open} />
               </p>
             </motion.section>
           )}
-        </div>
-      </div>
+        </>
+      ) : (
+        <motion.section variants={item} className="card p-5" aria-live="polite">
+          <h2 className="mb-2 font-semibold">Разбор с ChatGPT</h2>
+          {!ai ? (
+            <div className="grid gap-2">
+              <div className="skeleton h-4" />
+              <div className="skeleton h-4 w-2/3" />
+            </div>
+          ) : ai.state === "running" || ai.state === "queued" ? (
+            <p className="flex items-center gap-3">
+              <span className="spinner" /> Разбираю игру. Страницу можно закрыть, результат сохранится.
+            </p>
+          ) : (
+            <>
+              <p className="mb-4 text-dim">
+                {ai.text ||
+                  "Где ты мог выйти из драки? Когда ещё можно было нажать защиту? Проверь ключевые моменты по повтору."}
+              </p>
+              <button className="btn btn-primary" onClick={status?.device.state === "ready" ? analyze : settings}>
+                {status?.device.state === "ready" ? "Разобрать игру" : "Подключить ChatGPT"}
+              </button>
+              <p className="mt-3 text-[13px] text-dim">
+                В Codex уйдут статистика и данные до четырёх эпизодов. Сам повтор останется на сервере.
+              </p>
+            </>
+          )}
+        </motion.section>
+      )}
 
       {!review && D.swings.length > 0 && (
         <motion.section variants={item} className="card p-5">

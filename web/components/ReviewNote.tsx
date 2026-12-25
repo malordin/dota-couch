@@ -13,6 +13,18 @@ type Props = {
   open: (t: number, until?: number) => void;
 };
 
+/** Whether ReviewNote has anything to show for this moment (so the replay doesn't stack two cards). */
+export function hasReviewNote(text: string | undefined, at: number, until?: number) {
+  if (!text) return false;
+  const { paragraphs, moments, exercise } = parseReview(text);
+  const shared = (m: { from: number; to: number }) => Math.min(until ?? at, m.to) - Math.max(at, m.from);
+  const moment =
+    moments.find((m) => at >= m.from && at < m.to) ??
+    (until ? moments.filter((m) => shared(m) > 0).sort((a, b) => shared(b) - shared(a))[0] : undefined);
+  const said = moment?.text ?? [...paragraphs, exercise].find((p) => p.includes(tm(at)));
+  return Boolean(said || moments.length);
+}
+
 /** What the review said about the moment on screen, so it can be read while watching. */
 export default function ReviewNote({ text, at, until, open }: Props) {
   const { paragraphs, moments, exercise } = useMemo(() => parseReview(text), [text]);

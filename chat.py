@@ -1,6 +1,6 @@
 """Chat with the coach about one match: one pi run per message, pi keeps the conversation."""
 
-import asyncio, json, os, re, shutil, subprocess, tempfile
+import asyncio, json, os, re, shutil, subprocess, tempfile, time
 from pathlib import Path
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response, StreamingResponse
@@ -54,10 +54,61 @@ def history(key):
     return json.loads(path.read_text()) if path.exists() else []
 
 
+def _group_exchanges(messages):
+    """Groups messages into [user, coach] exchanges so sorting never splits a pair."""
+    groups = []
+    for m in messages:
+        if m.get("role") == "user" or not groups:
+            groups.append([m])
+        else:
+            groups[-1].append(m)
+    return groups
+
+
+def _exchange_at(group):
+    for m in group:
+        if isinstance(m.get("at"), (int, float)):
+            return m["at"]
+    return None
+
+
+def _read_live(path):
+    try:
+        data = json.loads(path.read_text())
+        if isinstance(data, dict):
+            return {"story": str(data.get("story") or ""), "messages": list(data.get("messages") or [])}
+    except (OSError, ValueError):
+        pass
+    return {"story": "", "messages": []}
+
+
 def played(key):
-    """What was asked and advised while the match was running."""
-    path = DATA / (key.split("-")[0] + ".live")
-    return json.loads(path.read_text()) if path.exists() else {"story": "", "messages": []}
+    """What was asked and advised while the match was running, including unfiled advice in its time window."""
+    mid = key.split("-")[0]
+    base = _read_live(DATA / (mid + ".live"))
+    report_path = DATA / (key + ".report")
+    unfiled_path = DATA / "unfiled.live"
+    if not (report_path.exists() and unfiled_path.exists()):
+        return base
+    try:
+        report = json.loads(report_path.read_text())
+        start = report.get("start")
+        duration = report.get("duration") or 0
+    except (OSError, ValueError):
+        return base
+    if not isinstance(start, (int, float)) or start <= 0:
+        return base
+    lo, hi = start - 600, start + duration + 600
+    extra = [
+        group
+        for group in _group_exchanges(_read_live(unfiled_path)["messages"])
+        if (at := _exchange_at(group)) is not None and lo <= at <= hi
+    ]
+    if not extra:
+        return base
+    merged = _group_exchanges(base["messages"]) + extra
+    merged.sort(key=lambda g: _exchange_at(g) if _exchange_at(g) is not None else -1)
+    return {"story": base["story"], "messages": [m for g in merged for m in g]}
 
 
 def during(key):
@@ -158,7 +209,7 @@ async def once(prompt, images):
 
 
 async def answer(
-    key, question, message, queue, guide=GUIDE, facts=None, options=MATCH_OPTIONS, images=(), look=None, saved=None, auto=False
+    key, question, message, queue, guide=GUIDE, facts=None, options=MATCH_OPTIONS, images=(), look=None, saved=None, auto=False, match=""
 ):
     """Runs to the end even if the browser goes away, then saves the exchange.
 
@@ -220,10 +271,13 @@ async def answer(
         if problem or not text.strip():
             print("Chat failed:", problem or "empty answer")
             raise ValueError()
-        asked = {"role": "user", "text": question, **({"images": len(images)} if images else {})}
+        now = int(time.time())
+        asked = {"role": "user", "text": question, "at": now, **({"images": len(images)} if images else {})}
         if seen:
             asked["seen"] = seen
-        pair = [asked, {"role": "coach", "text": text.strip(), **({"auto": True} if auto else {})}]
+        if match:
+            asked["match"] = match
+        pair = [asked, {"role": "coach", "text": text.strip(), "at": now, **({"auto": True} if auto else {})}]
         store(DATA / (key + ".chat"), (history(key) + pair)[-100:])
         if saved:
             saved(pair)
