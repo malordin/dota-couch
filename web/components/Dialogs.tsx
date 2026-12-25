@@ -77,6 +77,7 @@ export function Profile({
   call: (op: "sync" | "login" | "logout") => void;
 }) {
   const d = status?.device;
+  const viaGate = typeof document !== "undefined" && /(?:^|;\s*)gate=1(?:;|$)/.test(document.cookie);
   return (
     <Dialog title={status?.name ?? "Профиль"} close={close}>
       <p className="text-[14px] text-dim">Dota ID {status?.account}</p>
@@ -104,42 +105,52 @@ export function Profile({
         </p>
       </section>
 
-      <section className="mt-4 border-t border-line pt-4">
-        <h3 className="mb-2 font-semibold">ChatGPT для разбора матча</h3>
-        {d?.state === "ready" ? (
-          <>
-            <p className="mb-3 text-good">Codex подключён. Разбор запускается только по кнопке.</p>
-            <button className="btn" onClick={() => call("logout")}>
-              Выйти из ChatGPT
-            </button>
-          </>
-        ) : d?.state === "starting" ? (
-          <p className="flex items-center gap-3">
-            <span className="spinner" /> Получаю код…
-          </p>
-        ) : d?.state === "code" ? (
-          <>
-            <p>Подтверди свой вход на сервере Dota Coach. Используй код только если сам начал подключение.</p>
-            <div className="my-3 font-mono text-2xl font-bold tracking-widest">{d.code}</div>
-            <a className="btn btn-primary" target="_blank" rel="noopener" href="https://auth.openai.com/codex/device">
-              Открыть ChatGPT
-            </a>
-            <p className="mt-3 text-[13px] text-dim">
-              Если вход по коду отключён, разреши его в настройках безопасности ChatGPT. Вернись сюда после подтверждения.
+      {!viaGate && (
+        <section className="mt-4 border-t border-line pt-4">
+          <h3 className="mb-2 font-semibold">ChatGPT для разбора матча</h3>
+          {d?.state === "ready" ? (
+            <>
+              <p className="mb-3 text-good">Codex подключён. Разбор запускается только по кнопке.</p>
+              <button className="btn" onClick={() => call("logout")}>
+                Выйти из ChatGPT
+              </button>
+            </>
+          ) : d?.state === "starting" ? (
+            <p className="flex items-center gap-3">
+              <span className="spinner" /> Получаю код…
             </p>
-          </>
-        ) : (
-          <>
-            <p className="mb-3">
-              {d?.state === "error" ? "Вход не завершён. Попробуй ещё раз. " : ""}
-              Войди один раз на этом сервере. Разбор использует лимиты твоего тарифа.
-            </p>
-            <button className="btn btn-primary" onClick={() => call("login")}>
-              Войти в ChatGPT
-            </button>
-          </>
-        )}
-      </section>
+          ) : d?.state === "code" ? (
+            <>
+              <p>Подтверди свой вход на сервере Dota Coach. Используй код только если сам начал подключение.</p>
+              <div className="my-3 font-mono text-2xl font-bold tracking-widest">{d.code}</div>
+              <a className="btn btn-primary" target="_blank" rel="noopener" href="https://auth.openai.com/codex/device">
+                Открыть ChatGPT
+              </a>
+              <p className="mt-3 text-[13px] text-dim">
+                Если вход по коду отключён, разреши его в настройках безопасности ChatGPT. Вернись сюда после подтверждения.
+              </p>
+            </>
+          ) : (
+            <>
+              <p className="mb-3">
+                {d?.state === "error" ? "Вход не завершён. Попробуй ещё раз. " : ""}
+                Войди один раз на этом сервере. Разбор использует лимиты твоего тарифа.
+              </p>
+              <button className="btn btn-primary" onClick={() => call("login")}>
+                Войти в ChatGPT
+              </button>
+            </>
+          )}
+        </section>
+      )}
+
+      {viaGate && (
+        <section className="mt-4 border-t border-line pt-4">
+          <a className="btn" href="/auth/logout">
+            Выйти
+          </a>
+        </section>
+      )}
     </Dialog>
   );
 }

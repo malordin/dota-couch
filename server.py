@@ -9,9 +9,18 @@ import ipaddress
 import os
 import replay
 
+def parse_networks(value):
+    return [ipaddress.ip_network(net.strip()) for net in value.split(",") if net.strip()]
+
+
+def parse_denied(value):
+    return {ipaddress.ip_address(ip.strip()) for ip in value.split(",") if ip.strip()}
+
+
 host = os.getenv("HOST_IP", "192.168.0.5")
 # Anyone in this network may use the app: there is no other sign-in.
-allowed = ipaddress.ip_network(os.getenv("ALLOWED_NET", "192.168.0.0/24"))
+allowed = parse_networks(os.getenv("ALLOWED_NET", "192.168.0.0/24"))
+denied = parse_denied(os.getenv("DENY_IP", ""))
 public = host + ":" + os.getenv("HOST_PORT", "8765")
 port = 8765
 server = FastMCP(
@@ -189,7 +198,11 @@ from starlette.middleware.base import BaseHTTPMiddleware
 
 def local(address):
     ip = ipaddress.ip_address(address)
-    return ip.is_loopback or ip in allowed
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    if ip in denied:
+        return False
+    return ip.is_loopback or any(ip in net for net in allowed)
 
 
 async def local_only(req, call_next):

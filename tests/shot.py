@@ -3,12 +3,15 @@
 docker run --rm -e HOST_IP=127.0.0.1 -e HOST_PORT=8765 -v ./tests:/app/tests:ro <image> python -B tests/shot.py
 """
 
-import asyncio, io, sys, time
+import asyncio, io, json, os, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import httpx
 from PIL import Image
+from starlette.applications import Starlette
+from starlette.routing import Route
 
 import chat
 import live
@@ -40,6 +43,41 @@ async def main():
     await live.speak_up()
     assert asked[1][2] == 0 and live.unasked["problem"] == "нет связи", "a failure is kept for the page"
     assert not live.unasked["asking"] and not live.waiting["frames"]
+
+    # Token verification on /live/shot and PUBLIC_URL in generated configs.
+    tok = live.token()
+    mini_app = Starlette(routes=[
+        Route("/live/shot", live.shot, methods=["POST"]),
+        Route("/live/sharex", live.sharex),
+        Route("/live/config", live.config),
+    ])
+    chat.ready = lambda: True
+    live.wake = lambda: None
+    sample = png(16, 16)
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mini_app), base_url="http://test") as client:
+        r = await client.post("/live/shot", headers={"x-coach": "1"}, content=sample)
+        assert r.status_code == 403, "missing x-token must be refused"
+        r = await client.post("/live/shot", headers={"x-coach": "1", "x-token": "wrong"}, content=b"not-a-picture")
+        assert r.status_code == 403, "wrong x-token must be refused before reading body"
+        r = await client.post("/live/shot", headers={"x-token": tok}, content=sample)
+        assert r.status_code == 403, "missing x-coach must be refused"
+        r = await client.post("/live/shot", headers={"x-coach": "1", "x-token": tok}, content=sample)
+        assert r.status_code == 200, f"valid shot failed: {r.status_code} {r.text}"
+
+        os.environ.pop("PUBLIC_URL", None)
+        sxcu = (await client.get("/live/sharex")).json()
+        assert sxcu["Headers"] == {"x-coach": "1", "x-token": tok}, sxcu
+        assert sxcu["RequestURL"] == f"http://{os.environ['HOST_IP']}:{os.environ['HOST_PORT']}/live/shot", sxcu
+        cfg = (await client.get("/live/config")).text
+        assert f"http://{os.environ['HOST_IP']}:{os.environ['HOST_PORT']}/gsi" in cfg, cfg
+
+        os.environ["PUBLIC_URL"] = "https://dota.example.org/"
+        sxcu = (await client.get("/live/sharex")).json()
+        assert sxcu["RequestURL"] == "https://dota.example.org/live/shot", sxcu
+        assert sxcu["URL"] == "https://dota.example.org", sxcu
+        cfg = (await client.get("/live/config")).text
+        assert '"https://dota.example.org/gsi"' in cfg, cfg
+        os.environ.pop("PUBLIC_URL", None)
 
 
 chat.answer = answer

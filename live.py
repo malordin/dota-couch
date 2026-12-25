@@ -303,11 +303,15 @@ async def receive(req):
     return Response()
 
 
+def base_url():
+    public = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+    return public or "http://" + os.environ["HOST_IP"] + ":" + os.environ["HOST_PORT"]
+
+
 async def config(req):
-    address = os.environ["HOST_IP"] + ":" + os.environ["HOST_PORT"]
     text = f""""Dota Coach"
 {{
-    "uri"       "http://{address}/gsi"
+    "uri"       "{base_url()}/gsi"
     "timeout"   "5.0"
     "buffer"    "0.5"
     "throttle"  "1.0"
@@ -531,6 +535,8 @@ async def shot(req):
     """A screenshot posted as the raw body. The header keeps other web pages from posting here."""
     if req.headers.get("x-coach") != "1":
         return Response(status_code=403)
+    if not hmac.compare_digest(req.headers.get("x-token", "").encode(), token().encode()):
+        return Response(status_code=403)
     body = bytearray()
     async for chunk in req.stream():
         body += chunk
@@ -551,19 +557,25 @@ async def shot(req):
 
 async def sharex(req):
     """The ShareX uploader settings: double click imports them."""
-    address = "http://" + os.environ["HOST_IP"] + ":" + os.environ["HOST_PORT"]
+    address = base_url()
     uploader = {
         "Version": "15.0.0",
         "Name": "Dota Coach",
         "DestinationType": "ImageUploader",
         "RequestMethod": "POST",
         "RequestURL": address + "/live/shot",
-        "Headers": {"x-coach": "1"},
+        "Headers": {"x-coach": "1", "x-token": token()},
         "Body": "Binary",
         "URL": address,
         "ErrorMessage": "{json:error}",
     }
-    return JSONResponse(uploader, headers={"Content-Disposition": 'attachment; filename="dota-coach.sxcu"'})
+    return JSONResponse(
+        uploader,
+        headers={
+            "Content-Disposition": 'attachment; filename="dota-coach.sxcu"',
+            "Cache-Control": "no-store",
+        },
+    )
 
 
 async def art(req):

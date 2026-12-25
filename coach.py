@@ -408,7 +408,7 @@ async def dashboard(req):
     out = dict(
         **status,
         device=device,
-        verified=(DATA / "verified.json").exists(),
+        verified=bool(os.getenv("PUBLIC_URL", "").strip()) or (DATA / "verified.json").exists(),
         auto_count=sum(bool(x.get("done")) for x in pending.values()),
     )
     if key:
