@@ -1,12 +1,13 @@
 "use client";
 import { motion, useReducedMotion } from "motion/react";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { request, type Report } from "@/lib/api";
 import { dateOf, portrait, render, tm } from "@/lib/format";
 import { Icon, Img } from "./ui";
 
 export const TABS = [
   ["analysis", "Разбор"],
+  ["mistakes", "Ошибки"],
   ["verdict", "Тащил / руинил"],
   ["watch", "Повтор"],
   ["why", "Экономика"],
@@ -22,10 +23,12 @@ type Props = {
   ask: () => void;
   other?: boolean;
   hasAdvice?: boolean;
+  /** The chat is open beside the page: the button for it would only take room from the tabs. */
+  asked?: boolean;
   remove: () => void;
 };
 
-export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, remove }: Props) {
+export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, asked, remove }: Props) {
   const me = D.players[D.player];
   // Decoding the animated render costs frames, the replay map needs them more.
   const still = useReducedMotion() || view === "watch";
@@ -42,11 +45,21 @@ export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, remov
     };
   }, [me.unit]);
   const lift = { transform: `translateY(-${Math.max(3, (top - 0.02) * 100)}%)` };
+  // On a phone the tabs scroll: the chosen one is brought into sight.
+  const tabs = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    const row = tabs.current;
+    const chosen = row?.querySelector<HTMLElement>('[aria-selected="true"]');
+    if (row && chosen) row.scrollLeft = chosen.offsetLeft - (row.clientWidth - chosen.offsetWidth) / 2;
+  }, [view, D.id]);
   return (
     <header className="relative mb-4">
       {/* Valve's animated 3D render of the hero, faded into the page. */}
       {/* The render is a square with the head near its top: start at the page edge and barely shift it. */}
-      <div aria-hidden="true" className="hero-art pointer-events-none absolute -top-5 right-0 -z-10 hidden h-[215px] w-[460px] overflow-hidden md:block">
+      <div
+        aria-hidden="true"
+        className={"hero-art pointer-events-none absolute -top-5 right-0 -z-10 hidden h-[215px] w-[460px] overflow-hidden " + (asked ? "2xl:block" : "md:block")}
+      >
         <motion.div key={me.unit} initial={{ opacity: 0, x: 40 }} animate={{ opacity: 0.85, x: 0 }} transition={{ duration: 0.8 }}>
           {still ? (
             <img alt="" className="h-auto w-full" style={lift} src={render(me.unit, "png")} />
@@ -102,7 +115,8 @@ export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, remov
               № {D.id}
             </a>
             {other && <span className="rounded-full bg-accent-soft px-2.5 py-0.5 font-semibold text-accent">Чужой герой</span>}
-            <button id="remove" type="button" className="text-dim transition-colors hover:text-bad" onClick={remove}>
+            {/* Apart from the match number: a thumb aiming at one must not hit the other. */}
+            <button id="remove" type="button" className="ml-3 text-dim transition-colors hover:text-bad" onClick={remove}>
               Удалить
             </button>
           </div>
@@ -110,7 +124,11 @@ export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, remov
       </motion.div>
 
       <div className="mt-4 flex items-center justify-between gap-3">
-      <div role="tablist" className="flex w-fit max-w-full gap-1 overflow-x-auto rounded-2xl border border-line bg-side/80 p-1 backdrop-blur">
+      <div
+        ref={tabs}
+        role="tablist"
+        className="relative flex w-fit max-w-full gap-1 overflow-x-auto rounded-2xl border border-line bg-side/80 p-1 backdrop-blur max-lg:[scrollbar-width:none] lg:[scrollbar-width:thin]"
+      >
         {TABS.filter(([id]) => id !== "advice" || hasAdvice).map(([id, name]) => (
           <button
             key={id}
@@ -134,7 +152,11 @@ export default function MatchHeader({ D, view, tab, ask, other, hasAdvice, remov
           </button>
         ))}
       </div>
-        <button id="ask-top" className="btn btn-primary hidden shrink-0 rounded-full lg:inline-flex" onClick={ask}>
+        <button
+          id="ask-top"
+          className={"btn btn-primary hidden shrink-0 rounded-full " + (asked ? "" : "lg:inline-flex")}
+          onClick={ask}
+        >
           <Icon name="chat" /> Спросить тренера
         </button>
       </div>

@@ -1,0 +1,461 @@
+"""What Dota reports about the game being played (Game State Integration): the player, the minimap, the match journal."""
+
+import collections, json, logging, math, os, secrets, time
+
+import chat
+import coach
+import dota
+import habits
+from replay import DATA, store
+
+
+MATCH_WINDOW = 600
+TOKEN_FILE = DATA / "gsi-token"
+# The last thing the game told us. Memory only: it is stale a minute after a restart anyway.
+game = {}
+# What happened in the current match, as the game told it. Kept on disk: a restart mid-game must not lose it.
+JOURNAL = DATA / "journal.json"
+journal = {"match": "", "events": [], "seen": 0.0}
+try:
+    journal.update(json.loads(JOURNAL.read_text()))
+except (OSError, ValueError):
+    pass
+# What the minimap showed last: fallen buildings by side and where enemy heroes were. Memory only: the next packet refills it.
+map_now = {"match": "", "fallen": None, "spotted": {}, "kills": []}
+LANES = (("top", "топ"), ("mid", "мид"), ("bot", "бот"))
+# (unit name after the side, what players call it, how many there are)
+BUILDINGS = [
+    *((f"tower{n}_{lane}", f"T{n} {name}", 1) for lane, name in LANES for n in (1, 2, 3)),
+    ("tower4", "T4", 2),
+    *((f"{kind}_rax_{lane}", f"казарма {word} {name}", 1)
+      for lane, name in LANES for kind, word in (("melee", "ближняя"), ("range", "дальняя"))),
+]
+# (clock, ultimates and saving items the player could have pressed) for the last seconds, to judge a death.
+recent = collections.deque(maxlen=60)
+
+
+def token():
+    if not TOKEN_FILE.exists():
+        TOKEN_FILE.write_text(secrets.token_hex(16))
+        TOKEN_FILE.chmod(0o600)
+    return TOKEN_FILE.read_text().strip()
+
+
+def base_url():
+    public = os.getenv("PUBLIC_URL", "").strip().rstrip("/")
+    return public or "http://" + os.environ["HOST_IP"] + ":" + os.environ["HOST_PORT"]
+
+
+def nearby(data):
+    """Heroes within fighting range of the player by the minimap, as (enemies, allies). None without it."""
+    hero, icons = data.get("hero") or {}, data.get("minimap")
+    if not icons or "xpos" not in hero:
+        return None
+    enemies, allies = set(), set()
+    for x in icons.values():
+        unit = str(x.get("unitname", ""))
+        if not unit.startswith("npc_dota_hero_") or unit == hero.get("name"):
+            continue
+        if math.dist((x.get("xpos", 0), x.get("ypos", 0)), (hero["xpos"], hero.get("ypos", 0))) > 1600:
+            continue
+        if x.get("image") == "minimap_enemyicon":
+            enemies.add(unit)
+        elif x.get("image") in ("minimap_herocircle", "minimap_heroinvis"):
+            allies.add(unit)
+    return sorted(enemies), sorted(allies)  # lists: the state goes to the page as JSON
+
+
+def summarize(data):
+    """The part of a game state payload worth showing. None while the player isn't in a match."""
+    hero, me, area = data.get("hero") or {}, data.get("player") or {}, data.get("map") or {}
+    if not str(hero.get("name", "")).startswith("npc_dota_hero_"):
+        return None
+    slots = data.get("items") or {}
+
+    def names(prefix):
+        found = [
+            (slots.get(f"{prefix}{n}") or {}).get("name", "empty")
+            for n in range(9)
+        ]
+        return [x for x in found if x != "empty"]
+
+    kit = {}
+    for a in (data.get("abilities") or {}).values():
+        if isinstance(a, dict) and a.get("name") and not a["name"].startswith(("plus_", "seasonal_")):
+            level, cooldown = a.get("level", 0), a.get("cooldown", 0)
+            kit[a["name"]] = {"level": level, "cooldown": cooldown}
+            if a.get("ultimate") and not a.get("passive"):
+                kit[a["name"]]["ultimate"] = True
+                kit[a["name"]]["ready"] = bool(level and not cooldown and a.get("can_cast"))
+
+    mine, theirs = "radiant_score", "dire_score"
+    if me.get("team_name") == "dire":
+        mine, theirs = theirs, mine
+    return dict(
+        match=str(area.get("matchid", "")),
+        near=nearby(data),
+        clock=area.get("clock_time", 0),
+        score=[area.get(mine, 0), area.get(theirs, 0)],
+        hero=hero["name"],
+        level=hero.get("level", 0),
+        alive=hero.get("alive", True),
+        health_percent=hero.get("health_percent", 100),
+        mana=hero.get("mana", 0),
+        control=[x for x in ("stunned", "silenced", "hexed") if hero.get(x)],
+        # Saving items that could be pressed right now; the backpack can't be used.
+        ready_items=[
+            item["name"]
+            for n in range(6)
+            if (item := slots.get(f"slot{n}") or {}).get("name") in habits.ITEM_NAMES
+            and item.get("can_cast") and not item.get("cooldown")
+        ],
+        # Saving items already spent. Damage locks Blink for 3 s, that is not a use.
+        cooling=[
+            item["name"]
+            for n in range(6)
+            if (item := slots.get(f"slot{n}") or {}).get("name") in habits.ITEM_NAMES
+            and item.get("cooldown", 0) > 3
+        ],
+        respawn=hero.get("respawn_seconds", 0),
+        kills=me.get("kills", 0),
+        deaths=me.get("deaths", 0),
+        assists=me.get("assists", 0),
+        last_hits=me.get("last_hits", 0),
+        gold=me.get("gold", 0),
+        gpm=me.get("gpm", 0),
+        xpm=me.get("xpm", 0),
+        buyback_cost=hero.get("buyback_cost", 0),
+        buyback_cooldown=hero.get("buyback_cooldown", 0),
+        items=names("slot"),
+        stash=names("stash"),
+        neutral=names("neutral"),
+        scepter=bool(hero.get("aghanims_scepter")),
+        shard=bool(hero.get("aghanims_shard")),
+        abilities=kit,
+    )
+
+
+def button(name):
+    """Whether an ultimate is something to press in a fight. Traps and the like are ready all the time."""
+    return dota.cooldown(name) >= 30
+
+
+def valid_match(match):
+    s = str(match or "")
+    return s if s.isdigit() and s != "0" else ""
+
+
+def active_match(now=None):
+    """The match GSI reported recently enough (<= 10 min) to receive new questions."""
+    now = time.time() if now is None else now
+    m = valid_match(journal.get("match"))
+    seen = float(journal.get("seen") or 0)
+    return m if m and 0 <= now - seen <= MATCH_WINDOW else ""
+
+
+def archive(match, messages=()):
+    """Everything said and seen in one match, kept for the review afterwards."""
+    m = valid_match(match)
+    now = int(time.time())
+    stamped = [{"at": now, **msg} if "at" not in msg else dict(msg) for msg in messages]
+    if not m:
+        if not stamped:
+            return
+        state, age = current()
+        if state and state["match"] == "0" and age < 45:
+            stamped = [{**msg, "lobby": True} for msg in stamped]  # a bot game or a demo: part of no real match
+        path = DATA / "unfiled.live"
+        kept = chat._read_live(path)
+        kept["messages"] += stamped
+        store(path, kept)
+        return
+    path = DATA / f"{m}.live"
+    kept = chat._read_live(path)
+    if m == journal["match"]:
+        kept["story"] = story()
+    kept["messages"] += stamped
+    store(path, kept)
+
+
+def import_match():
+    """The match the game last talked about: Steam's own list can lag behind it."""
+    state, age = current()
+    if journal["match"].isdigit() and (state is None or age > 60):
+        coach.queue(int(journal["match"]))
+
+
+def track(old, new):
+    """Turns two consecutive states into journal events and saves them."""
+    if new["match"] != journal["match"]:
+        journal.update(match=new["match"], events=[], side="", nick="", heroes={}, picked=[], gear={}, board=None)
+        recent.clear()
+    if old and old["match"] != new["match"]:
+        old = None
+    clock, events, found = new["clock"], journal["events"], []
+    ready = [name for name, a in new["abilities"].items() if a.get("ready")]
+    if old:
+        if old["alive"] and not new["alive"]:
+            moments = {at: (ults, items) for at, ults, items, _ in recent if 0 <= clock - at <= 6}
+            around = [near for at, _, _, near in recent if near and 0 <= clock - at <= 6]
+            # Two free seconds with the button ready: a single one is not enough to blame anyone.
+            ults, items = (
+                [name for name, seconds in collections.Counter(x for m in moments.values() for x in m[n]).items()
+                 if seconds >= 2]
+                for n in (0, 1)
+            )
+            # Ready some seconds ago but pressed before dying is not a missed button.
+            items = [x for x in items if x not in new["cooling"]]
+            ults = [x for x in ults if not new["abilities"].get(x, {}).get("cooldown")]
+            death = {"kind": "death", "ults": [name for name in ults if button(name)]}
+            if around:
+                death["enemies"], death["allies"] = (sorted(set().union(*(near[n] for near in around))) for n in (0, 1))
+            if items:
+                death["items"] = items
+            if any(e["kind"] == "death" and clock - e["clock"] <= 120 for e in events):
+                death["again"] = True
+            found.append(death)
+        for name, a in new["abilities"].items():
+            before = old["abilities"].get(name, {})
+            if a.get("ultimate") and a["level"] and a["cooldown"] and before.get("cooldown") == 0 and button(name):
+                found.append({"kind": "cast", "name": name})
+        carried = set(old["items"] + old["stash"])
+        gained = [x for x in new["items"] + new["stash"] if x not in carried]
+        if gained:
+            shop, logged = dota.items(), {e.get("name") for e in events}
+            found += [
+                {"kind": "item", "name": x}
+                for x in gained
+                if x not in logged and not x.startswith("item_recipe")
+                and shop.get(x.removeprefix("item_"), {}).get("cost", 0) >= 900
+            ]
+    last = next((e["clock"] for e in reversed(events) if e["kind"] == "score"), None)
+    if clock > 0 and (last is None or clock - last >= 120):
+        found.append({"kind": "score", "score": new["score"]})
+    free = new["alive"] and not set(new["control"]) - {"silenced"}
+    recent.append((clock, ready if new["alive"] and not new["control"] else [], new["ready_items"] if free else [],
+                   new["near"] if new["alive"] else None))
+    if found:
+        logging.getLogger("coach").info("журнал %s: %s:%02d %s", new["match"], clock // 60, clock % 60, found)
+        events += [{"clock": clock, **e} for e in found]
+        del events[:-150]
+        store(JOURNAL, journal)
+        archive(journal["match"])
+
+
+def heroes_in_words(units):
+    if not units:
+        return "никого"
+    names = {x["name"]: x["localized_name"] for x in dota.heroes().values()}
+    return ", ".join(names.get(u, u) for u in units)
+
+
+def story():
+    """The journal in words, for the coach."""
+    lines = []
+    for e in journal["events"]:
+        if e["kind"] == "death":
+            names = ", ".join(
+                [*map(dota.ability_name, e["ults"]), *(habits.ITEM_NAMES[x] for x in e.get("items", []))]
+            )
+            text = "умер" + (f", а {names} так и остался готов (перед смертью было время без контроля)" if names else "")
+            if "enemies" in e:
+                text += f"; рядом перед смертью по миникарте: враги {heroes_in_words(e['enemies'])}, свои {heroes_in_words(e['allies'])}"
+        elif e["kind"] == "cast":
+            text = "применил " + dota.ability_name(e["name"])
+        elif e["kind"] == "item":
+            text = "получил " + dota.items().get(e["name"].removeprefix("item_"), {}).get("dname", e["name"])
+        else:
+            text = f"счёт {e['score'][0]}:{e['score'][1]} (свои:враги)"
+        sign, seconds = "-" if e["clock"] < 0 else "", abs(e["clock"])
+        lines.append(f"{sign}{seconds // 60}:{seconds % 60:02d} {text}")
+    return "Журнал этой катки из самой игры:\n" + "\n".join(lines) if lines else ""
+
+
+def alert():
+    """What the coach says without being asked: at the start, after a death, when a saving item arrives."""
+    state, age = current()
+    if not state or age >= 45:
+        return None
+    clock, match = state["clock"], journal["match"]
+    told = habits.current()["list"]
+    known = {h["id"]: h for h in told}
+    say = lambda ident, text: {"id": f"{match}-{ident}", "text": text}
+    death = next((e for e in reversed(journal["events"]) if e["kind"] == "death"), None)
+    if death and 0 <= clock - death["clock"] <= 60:
+        parts, habit = [], None
+        if death["ults"]:
+            name = dota.ability_name(death["ults"][0])
+            parts.append(f"Умер, а {name} был готов. Когда враг уже на тебе, сначала ульт, потом всё остальное.")
+            habit = known.get("ult")
+        elif death.get("items"):
+            item = death["items"][0]
+            parts.append(f"Умер с готовым {habits.ITEM_NAMES[item]}.")
+            habit = next((h for h in told if h["id"].startswith("save:") and item == habits.SAVES[h["id"][5:]][0]), None)
+        foes, friends = len(death.get("enemies", ())), len(death.get("allies", ()))
+        # The same measure as the habit: alone against two, or two fewer.
+        if foes >= 2 and (not friends or foes - friends >= 3):
+            parts.append(f"Поймали в меньшинстве: врагов рядом {foes}, своих {friends}.")
+            habit = habit or known.get("outnumbered")
+        if death.get("again"):
+            parts.append("Вторая смерть за две минуты: не возвращайся туда же.")
+            habit = habit or known.get("again")
+        if habit:
+            parts.append("Это не в первый раз: " + habit["stat"] + ".")
+        return say(death["clock"], " ".join(parts)) if parts else None
+    if told and clock <= 60:
+        return say("start", "На эту катку: " + " ".join(h["remind"] for h in told[:2]))
+    for e in reversed(journal["events"]):
+        if e["kind"] == "item" and 0 <= clock - e["clock"] <= 30:
+            for name, (item, label) in habits.SAVES.items():
+                if e["name"] == item and "save:" + name in known:
+                    return say(item, f"{label} есть. " + known["save:" + name]["remind"])
+    return None
+
+
+def note(data, match):
+    """The player's side and nick, and the heroes the minimap has shown. The draft has these before there is a hero."""
+    if not match or match != journal["match"]:
+        return
+    me = data.get("player") or {}
+    side = me.get("team_name")
+    side = side if side in ("radiant", "dire") else journal.get("side", "")
+    seen = dict(journal.get("heroes") or {})
+    picked = set(journal.get("picked") or [])
+    for icon in (data.get("minimap") or {}).values():
+        unit = str(icon.get("unitname", "")) if isinstance(icon, dict) else ""
+        if not unit.startswith("npc_dota_hero_"):
+            continue
+        # Before the map the game shows all ten heroes as plain circles, all under one team number.
+        if icon.get("image") == "minimap_plaincircle":
+            # A hero someone only hovered sits in the very middle and is not in the game.
+            if (icon.get("xpos"), icon.get("ypos")) != (0, 0):
+                picked.add(unit)
+        elif icon.get("team") in (2, 3):
+            seen[unit] = icon["team"]
+    # With the own five known, the rest of the ten are the enemies, seen in the game or not.
+    own = {"radiant": 2, "dire": 3}.get(side)
+    if own and sum(team == own for team in seen.values()) == 5:
+        seen.update({unit: 5 - own for unit in picked - seen.keys()})
+    known = dict(side=side, nick=str(me.get("name") or journal.get("nick", ""))[:40], heroes=seen, picked=sorted(picked))
+    if any(journal.get(k) != v for k, v in known.items()):
+        journal.update(known)
+        store(JOURNAL, journal)
+
+
+def area(x, y, side):
+    """A spot of the map in words. The bases are bottom left (Radiant) and top right, the river runs across them."""
+    if x < -3900 and y < -3400 or x > 3500 and y > 3000:
+        return "база " + ("Radiant" if x < 0 else "Dire")
+    if x < -5500 or y > 5500:
+        return "топ"
+    if x > 5500 or y < -5500:
+        return "бот"
+    if abs(x - y) < 1200:
+        return "мид"
+    half = "сверху" if y > x else "снизу"
+    if abs(x + y) < 1500:
+        return "река " + half
+    radiant = x + y < 0
+    return ("наш лес " if radiant == (side == "radiant") else "их лес ") + half
+
+
+def look_at_map(data, match):
+    """Keeps what the minimap shows: which buildings are gone and where enemy heroes are."""
+    if map_now["match"] != match:
+        map_now.update(match=match, fallen=None, spotted={}, kills=[])
+    icons = [x for x in (data.get("minimap") or {}).values() if isinstance(x, dict)]
+    standing = collections.Counter(str(x.get("unitname", "")) for x in icons)
+    # Both ancients on it: a whole picture, not an older config without the minimap.
+    if standing["npc_dota_goodguys_fort"] and standing["npc_dota_badguys_fort"]:
+        map_now["fallen"] = {
+            side: [label for unit, label, count in BUILDINGS if standing[f"npc_dota_{team}_{unit}"] < count]
+            for side, team in (("radiant", "goodguys"), ("dire", "badguys"))
+        }
+    clock = (data.get("map") or {}).get("clock_time", 0)
+    # The game never says which enemy is dead, only the score: the last 100 s are about a late game respawn.
+    kills = (data.get("map") or {}).get(f"{journal.get('side')}_score")
+    if kills is not None:
+        map_now["kills"] = [k for k in map_now["kills"] if clock - k[0] <= 100] + [(clock, kills)]
+    for x in icons:
+        unit = str(x.get("unitname", ""))
+        if x.get("image") == "minimap_enemyicon" and unit.startswith("npc_dota_hero_"):
+            map_now["spotted"][unit] = (clock, x.get("xpos", 0), x.get("ypos", 0))
+
+
+def seen_on_map():
+    """Fallen buildings and where the enemies were last seen, in words for the model."""
+    side, match = journal.get("side"), active_match()
+    if not side or not match or map_now["match"] != match:
+        return ""
+    lines = []
+    if map_now["fallen"]:
+        ours, theirs = map_now["fallen"][side], map_now["fallen"]["dire" if side == "radiant" else "radiant"]
+        lines.append(
+            f"ПОСТРОЙКИ (миникарта): у нас снесено: {', '.join(ours) or 'ничего'}. "
+            f"У врагов снесено: {', '.join(theirs) or 'ничего'}."
+        )
+    state, _ = current()
+    enemies = [u for u, team in (journal.get("heroes") or {}).items() if (team == 2) != (side == "radiant")]
+    if state and enemies:
+        names = {x["name"]: x["localized_name"] for x in dota.heroes().values()}
+        seen, lost = [], []
+        for unit in enemies:
+            at, x, y = map_now["spotted"].get(unit, (None, 0, 0))
+            ago = None if at is None else max(0, int(state["clock"] - at))
+            if ago is None or ago > 90:
+                lost.append(names.get(unit, unit))
+            else:
+                when = "сейчас" if ago < 3 else f"{ago} с назад"
+                seen.append(f"{names.get(unit, unit)}: {area(x, y, side)}, {when}")
+        lines.append(
+            "ГДЕ ВРАГИ (миникарта): " + ("; ".join(seen) or "никого не видно")
+            + (f". Давно не видно: {', '.join(lost)}" if lost else "") + "."
+        )
+        killed = map_now["kills"][-1][1] - map_now["kills"][0][1] if map_now["kills"] else 0
+        if killed > 0:
+            lines.append(
+                f"СВЕЖИЕ УБИЙСТВА: за последние 100 с наши убили врагов: {killed}. Кто из них ещё мёртв, игра не говорит: "
+                "позиция выше может быть позицией уже мёртвого, не пиши, что он там сейчас или идёт к нам. "
+                "Если убито трое и больше, это окно на постройки или Рошана."
+            )
+    return "\n".join(lines)
+
+
+def sides():
+    """Who is whose in the current match, in words for the model."""
+    side = journal.get("side")
+    if not side or not active_match():
+        return ""
+    ours, theirs = ("Radiant", "Dire") if side == "radiant" else ("Dire", "Radiant")
+    text = (
+        f"СТОРОНА (из самой игры): ник игрока «{journal.get('nick', '')}», он играет за {ours}. "
+        f"Все герои {ours} союзники, все герои {theirs} враги."
+    )
+    number = 2 if side == "radiant" else 3
+    heroes = journal.get("heroes") or {}
+    if heroes:
+        names = {x["name"]: x["localized_name"] for x in dota.heroes().values()}
+        allies, enemies = (
+            ", ".join(names.get(u, u) for u, team in heroes.items() if (team == number) is own) or "пока не видно"
+            for own in (True, False)
+        )
+        text += f"\nСОСТАВ (что показала миникарта): союзники: {allies}. Враги: {enemies}."
+    return text
+
+
+# The stages before the map: heroes are being picked, there is no hero panel and no scoreboard to read.
+DRAFT = {"WAIT_FOR_PLAYERS_TO_LOAD", "CUSTOM_GAME_SETUP", "HERO_SELECTION", "PLAYER_DRAFT", "STRATEGY_TIME",
+         "TEAM_SHOWCASE", "WAIT_FOR_MAP_TO_LOAD"}
+
+
+def drafting():
+    """Whether the game has just said that heroes are still being picked."""
+    fresh = game and time.time() - game["received"] < 45
+    return bool(fresh and str(game.get("phase", "")).removeprefix("DOTA_GAMERULES_STATE_") in DRAFT)
+
+
+def current():
+    """The match state and how many seconds ago the game last reported."""
+    if not game:
+        return None, None
+    return game["state"], int(time.time() - game["received"])

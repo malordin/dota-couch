@@ -4,12 +4,13 @@ import hashlib
 import hmac
 import html
 import ipaddress
+import json
 import os
 import re
 import secrets
 import time
 from pathlib import Path
-from urllib.parse import urlencode, urlsplit
+from urllib.parse import quote, urlencode, urlsplit
 
 import httpx
 import uvicorn
@@ -178,6 +179,7 @@ def make_app(
     users=None,
     backend_host=None,
     data_dir=None,
+    activity_dir=None,
     backend_transport=None,
     steam_transport=None,
 ):
@@ -188,10 +190,83 @@ def make_app(
     user_map = parse_users(os.getenv("USERS", "") if users is None else users) if not isinstance(users, dict) else dict(users)
     bhost = (os.getenv("BACKEND_HOST", "") if backend_host is None else backend_host).strip()
     secret = load_secret(os.getenv("GATE_DATA", "/data") if data_dir is None else data_dir)
+    act_dir = (os.getenv("ACTIVITY_DIR", "") if activity_dir is None else activity_dir).strip()
+    act_path = Path(act_dir) / "activity.json" if act_dir else None
 
     states = {}
     used_nonces = {}
     clients = {"backend": None, "steam": None}
+    activity = {}
+    last_write = {"at": 0.0}
+
+    def save_activity():
+        if act_path is None:
+            return
+        tmp = act_path.with_name(act_path.name + ".tmp")
+        tmp.write_text(json.dumps(activity, ensure_ascii=False))
+        os.replace(tmp, act_path)
+        last_write["at"] = time.time()
+
+    if act_path is not None:
+        try:
+            if act_path.exists():
+                loaded = json.loads(act_path.read_text())
+                if isinstance(loaded, dict):
+                    activity.update(loaded)
+            else:
+                act_path.parent.mkdir(parents=True, exist_ok=True)
+                save_activity()
+        except Exception as e:
+            print("Activity init failed:", type(e).__name__)
+
+    def record_activity(account_id, kind=None, *, match=None, hero=None, won=None, name=None, visit=False):
+        if act_path is None or not account_id:
+            return
+        try:
+            now = int(time.time())
+            aid = str(account_id)
+            rec = activity.get(aid)
+            if not isinstance(rec, dict):
+                rec = {"name": None, "first_seen": now, "last_seen": 0, "events": []}
+                activity[aid] = rec
+            prev_seen = int(rec.get("last_seen") or 0)
+            events = rec.setdefault("events", [])
+            dirty = False
+
+            if name and rec.get("name") != name:
+                rec["name"] = str(name)[:80]
+                dirty = True
+            if visit and (not prev_seen or now - prev_seen >= 1800):
+                events.append({"t": now, "kind": "visit", "match": None, "hero": None, "won": None})
+                dirty = True
+            if kind:
+                skip = False
+                if kind in ("match", "replay") and match is not None:
+                    skip = any(e.get("kind") == kind and e.get("match") == match and now - int(e.get("t") or 0) < 1800 for e in reversed(events))
+                elif kind == "game":
+                    skip = any(e.get("kind") == "game" and now - int(e.get("t") or 0) < 600 for e in reversed(events))
+                if not skip:
+                    events.append({"t": now, "kind": kind, "match": match, "hero": hero, "won": won})
+                    dirty = True
+
+            if len(events) > 200:
+                del events[:-200]
+            rec["last_seen"] = now
+            if dirty or now - last_write["at"] >= 60:
+                save_activity()
+        except Exception as e:
+            print("Activity record failed:", type(e).__name__)
+
+    def match_id_of(req):
+        key = req.query_params.get("key", "")
+        mid = key.split("-", 1)[0]
+        return int(mid) if mid.isdigit() else None
+
+    def is_reset_body(body):
+        try:
+            return json.loads(body).get("reset") is True
+        except Exception:
+            return False
 
     def backend_client():
         if clients["backend"] is None:
@@ -228,6 +303,9 @@ def make_app(
             )
         )
 
+    return_to = {}  # sign-in state -> the page it was started from
+    PAGE = re.compile(r"/\?[A-Za-z0-9=&._-]{1,100}")
+
     async def auth_login(req):
         if req.method != "GET":
             return PlainTextResponse("Method Not Allowed", 405)
@@ -235,6 +313,10 @@ def make_app(
         prune(states, STATE_TTL, now, cap=1000)
         state = secrets.token_urlsafe(24)
         states[state] = now
+        for old in [s for s in return_to if s not in states]:
+            del return_to[old]
+        if PAGE.fullmatch(req.query_params.get("next", "")):
+            return_to[state] = req.query_params["next"]
         params = {
             "openid.ns": OPENID_NS,
             "openid.mode": "checkid_setup",
@@ -307,7 +389,7 @@ def make_app(
                 )
             )
         token = sign_session(account_id, secret, int(now) + SESSION_TTL)
-        res = RedirectResponse("/", 303, headers={"Cache-Control": "no-store"})
+        res = RedirectResponse(return_to.pop(state, "/"), 303, headers={"Cache-Control": "no-store"})
         clear_state(res)
         res.set_cookie("__Host-session", token, max_age=SESSION_TTL, httponly=True, secure=True, samesite="lax", path="/")
         res.set_cookie("gate", "1", max_age=SESSION_TTL, httponly=False, secure=True, samesite="lax", path="/")
@@ -332,7 +414,11 @@ def make_app(
         suffix = req.url.path + (f"?{req.url.query}" if req.url.query else "")
         last_403 = None
         had_error = False
-        for backend in dict.fromkeys(user_map.values()):
+        tried = set()
+        for aid, backend in user_map.items():
+            if backend in tried:
+                continue
+            tried.add(backend)
             try:
                 upstream = await backend_client().post(backend + suffix, content=body, headers=headers)
             except httpx.HTTPError:
@@ -341,6 +427,9 @@ def make_app(
             if upstream.status_code == 403:
                 last_403 = upstream
                 continue
+            # A program reporting what it does or looking for a newer one is not its owner playing.
+            if 200 <= upstream.status_code < 300 and req.url.path not in ("/live/log", "/live/update"):
+                record_activity(aid, "game")
             return copy_response(upstream)
         if had_error:
             return PlainTextResponse("Bad Gateway", 502)
@@ -356,11 +445,13 @@ def make_app(
                 res.headers.append(k, v)
         return res
 
-    async def user_proxy(req, backend):
+    async def user_proxy(req, backend, account_id):
         if req.method == "POST" and req.url.path in ("/personal/login", "/personal/logout"):
             return PlainTextResponse("Forbidden", 403)
         if req.method not in ("GET", "HEAD") and req.headers.get("origin") != pub:
             return PlainTextResponse("Forbidden", 403)
+        if req.url.path.startswith("/steam/"):  # the owner's LAN profile check, it redirects to a LAN address
+            return PlainTextResponse("Not Found", 404)
         body = b"" if req.method in ("GET", "HEAD") else await read_body(req, MAX_BODY)
         if body is None:
             return PlainTextResponse("Payload Too Large", 413)
@@ -377,10 +468,41 @@ def make_app(
         # Refuse if httpx normalised or decoded the path differently from what the gate checked.
         if backend_req.url.path != req.url.path:
             return PlainTextResponse("Not Found", 404)
+
+        record_activity(account_id, visit=True)
+        path = req.url.path
+        buffered = req.method == "GET" and path in ("/api/report", "/personal/status")
         try:
-            upstream = await client.send(backend_req, stream=True)
+            upstream = await client.send(backend_req, stream=not buffered)
         except httpx.HTTPError:
             return PlainTextResponse("Bad Gateway", 502)
+
+        if buffered:
+            if upstream.status_code == 200:
+                try:
+                    payload = upstream.json()
+                    if path == "/api/report" and isinstance(payload, dict):
+                        ps = payload.get("players") or []
+                        pi = payload.get("player")
+                        hero = ps[pi].get("hero") if isinstance(pi, int) and 0 <= pi < len(ps) else None
+                        record_activity(account_id, "match", match=payload.get("id"), hero=hero, won=payload.get("won"))
+                    elif path == "/personal/status" and isinstance(payload, dict) and payload.get("name"):
+                        record_activity(account_id, name=payload["name"])
+                except Exception as e:
+                    print("Activity parse failed:", type(e).__name__)
+            res = copy_response(upstream)
+            res.headers["X-Accel-Buffering"] = "no"
+            return res
+
+        if 200 <= upstream.status_code < 300:
+            if req.method == "GET" and path == "/api/window":
+                record_activity(account_id, "replay", match=match_id_of(req))
+            elif req.method == "POST" and path == "/personal/analyze":
+                record_activity(account_id, "review", match=match_id_of(req))
+            elif req.method == "POST" and path == "/personal/chat" and not is_reset_body(body):
+                record_activity(account_id, "chat", match=match_id_of(req))
+            elif req.method == "POST" and path == "/live/chat" and not is_reset_body(body):
+                record_activity(account_id, "live")
 
         async def stream():
             try:
@@ -428,18 +550,22 @@ def make_app(
             return await machine_proxy(req, MAX_GSI_BODY)
         if req.method == "POST" and path == "/live/shot":
             return await machine_proxy(req, MAX_BODY)
+        if req.method == "POST" and path in ("/live/log", "/live/update"):
+            return await machine_proxy(req, MAX_GSI_BODY)
 
         account_id = verify_session(req.cookies.get("__Host-session", ""), secret)
         if account_id is None or account_id not in user_map:
             if req.method == "GET" and path == "/":
+                wanted = "/?" + req.url.query
+                login = "/auth/login" + ("?next=" + quote(wanted, safe="") if PAGE.fullmatch(wanted) else "")
                 return page(
                     "Вход - Dota Coach",
                     "Dota Coach",
-                    '<p>Личный кабинет тренера по Dota 2.</p><a class="btn" href="/auth/login">Войти через Steam</a>',
+                    f'<p>Личный кабинет тренера по Dota 2.</p><a class="btn" href="{login}">Войти через Steam</a>',
                 )
             return PlainTextResponse("Unauthorized", 401, headers={**SECURITY_HEADERS, "Cache-Control": "no-store"})
 
-        return await user_proxy(req, user_map[account_id])
+        return await user_proxy(req, user_map[account_id], account_id)
 
     async def app(scope, receive, send):
         if scope["type"] == "lifespan":

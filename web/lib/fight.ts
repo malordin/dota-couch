@@ -3,7 +3,7 @@ import type { Cast, Report, Window } from "./api";
 import { castIcon } from "./effects";
 import { plural } from "./format";
 import { blows, slots } from "./hits";
-import { label, sample, type Band, type Step } from "./replay";
+import { label, moveText, sample, type Band, type Move, type Step } from "./replay";
 
 /** How close to a death a hero has to be to count as taking part, in world units. */
 const NEAR = 1500;
@@ -220,12 +220,12 @@ export function dynamicView(
   if (!count) return fit(cx0, cy0, 1950, 1450);
   const cx = (minX + maxX) * 0.5;
   const cy = (minY + maxY) * 0.5;
-  return fit(cx, cy, (maxX - minX) / 2 + 800, (maxY - minY) / 2 + 700);
+  return fit(cx, cy, (maxX - minX) / 2 + 1150, (maxY - minY) / 2 + 950);
 }
 
 export type Moment = {
   t: number;
-  kind: "cast" | "death" | "control" | "fail";
+  kind: "cast" | "death" | "control" | "fail" | "move";
   who: number;
   text: string;
   key?: string;
@@ -244,6 +244,7 @@ export function moments(
   to: number,
   show?: Set<number>,
   inFight?: Set<string>,
+  moves: Move[] = [],
 ): Moment[] {
   const list: Moment[] = casts
     .filter((c) => c[0] >= from - 3 && c[0] <= to && (!show || show.has(c[1])))
@@ -272,6 +273,9 @@ export function moments(
   for (const b of bands)
     if (b.name !== "Мёртв")
       list.push({ t: b.from, kind: "control", who: D.player, text: `${b.name} на тебе, ${(b.to - b.from).toFixed(1)} с` });
+  for (const m of moves)
+    if (m.t >= from && m.t <= to)
+      list.push({ t: m.t, kind: "move", who: m.by < 0 ? D.player : m.by, text: moveText(m) });
   for (const s of steps)
     if (s.count)
       list.push({ t: s.t, kind: "fail", who: D.player, text: s.what + (s.count > 1 ? ` (${s.count} ${plural(s.count, "раз", "раза", "раз")} подряд)` : "") });

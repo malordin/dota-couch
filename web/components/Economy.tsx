@@ -44,7 +44,7 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
 
   const verdictLine = useMemo(() => {
     if (nwDiff >= 2000) {
-      return `Ты перефармил ${opp.hero} на ${fmt(nwDiff)} золота. Главный вопрос: успел ли ты реализовать эти слоты в драках и по вышкам.`;
+      return `В конце твой нетворс на ${fmt(nwDiff)} больше, чем у ${opp.hero}. Главный вопрос: успел ли ты реализовать эти слоты в драках и по вышкам.`;
     }
     if (nwDiff <= -2000) {
       if (gr && gr.death_loss >= 1500) {
@@ -64,7 +64,7 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
       {/* Row 1: 3 clear coaching KPI cards */}
       <div className="grid gap-3 md:grid-cols-3">
         <motion.article variants={item} className="card p-4">
-          <div className="text-[12px] font-semibold tracking-wide text-dim uppercase">Твой фарм vs {opp.hero}</div>
+          <div className="text-[12px] font-semibold tracking-wide text-dim uppercase">Твой нетворс в конце vs {opp.hero}</div>
           <div className="mt-2 flex items-baseline gap-2">
             <b className="text-2xl font-extrabold">{fmt(me.net_worth)}</b>
             <span className={"text-[14px] font-bold " + (nwDiff >= 0 ? "text-good" : "text-bad")}>
@@ -107,6 +107,10 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
                 <span>
                   <i className="mr-1 inline-block h-2 w-2 rounded-full bg-[#ff9a1f]" />
                   Фраги {fmtK(gr.heroes)}
+                </span>
+                <span>
+                  <i className="mr-1 inline-block h-2 w-2 rounded-full bg-[#ff9fd8]" />
+                  Здания {fmtK(gr.buildings)}
                 </span>
               </div>
               <div className="mt-1.5 text-[13px]">
@@ -155,11 +159,11 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
                       key={it.key + it.time}
                       onClick={() => open(Math.max(0, it.time - 5))}
                       title={`${it.name} в ${tm(it.time)} (${fmt(it.cost)} золота)`}
-                      className="flex items-center gap-1.5 rounded-xl border border-line bg-raised/70 px-2 py-1 text-[12px] transition-colors hover:border-accent hover:bg-raised"
+                      className="flex items-center gap-1.5 rounded-xl border border-line bg-raised/70 px-2 py-1 text-left text-[12px] transition-colors hover:border-accent hover:bg-raised"
                     >
-                      <Img src={itemIcon(it.key)} alt={it.name} className="h-5 w-7 rounded object-cover" />
-                      <span className="max-w-[92px] truncate font-medium">{it.name}</span>
-                      <time className="font-mono text-[11px] font-semibold text-accent">{tm(it.time)}</time>
+                      <Img src={itemIcon(it.key)} alt={it.name} className="h-5 w-7 shrink-0 rounded object-cover" />
+                      <span className="font-medium">{it.name}</span>
+                      <time className="shrink-0 font-mono text-[11px] font-semibold text-accent">{tm(it.time)}</time>
                     </button>
                   ))}
                 </div>
@@ -174,11 +178,11 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <div>
             <h2 className="font-semibold">
-              {activeMode === "duel" ? `Твой нетворс против ${opp.hero}` : "Преимущество команды по золоту"}
+              {activeMode === "duel" ? `Заработанное золото: ты и ${opp.hero}` : "Преимущество команды по золоту"}
             </h2>
             <p className="text-[13px] text-dim">
               {activeMode === "duel"
-                ? `Зелёная зона: ты впереди ${opp.hero}. Красная: он перефармил тебя.`
+                ? `Всё золото за игру, вместе с уже потраченным, поэтому не равно нетворсу. Зелёная зона: больше заработал ты, красная: ${opp.hero}.`
                 : `Пик вашей команды: +${fmt(Math.max(0, ...D.lead))} золота.`}
             </p>
           </div>
@@ -219,20 +223,22 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
       {/* Row 4: Where the game broke (swings) + compact tower damage */}
       <div className="grid items-start gap-4 xl:grid-cols-[1.5fr_1fr]">
         <motion.section variants={item} className="card p-5">
-          <h2 className="mb-1 font-semibold">Где сломалась игра</h2>
+          <h2 className="mb-1 font-semibold">{D.won ? "Где проседали по золоту" : "Где сломалась игра"}</h2>
           <p className="mb-3 text-[13px] text-dim">Самые дорогие просадки по золоту. Нажми «Смотреть», чтобы разобрать момент.</p>
           {D.swings.map((s) => {
             const myDeathInSwing = s.deaths.find(([, hero]) => hero === me.hero);
             return (
               <article key={s.minute} className="border-t border-line py-3 first-of-type:border-0">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span className="font-mono text-[14px] font-bold">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="whitespace-nowrap font-mono text-[14px] font-bold">
                       {tm((s.minute - 2) * 60)}-{tm(s.minute * 60)}
                     </span>
-                    <b className="rounded-md bg-bad/15 px-2 py-0.5 text-[13px] text-bad">−{fmt(s.lost)} золота</b>
+                    <b className="whitespace-nowrap rounded-md bg-bad/15 px-2 py-0.5 text-[13px] text-bad">
+                      −{fmt(s.lost)} золота
+                    </b>
                     {myDeathInSwing && (
-                      <span className="rounded-md bg-bad/25 px-2 py-0.5 text-[11px] font-bold text-bad">
+                      <span className="whitespace-nowrap rounded-md bg-bad/25 px-2 py-0.5 text-[11px] font-bold text-bad">
                         Ты погиб в {tm(myDeathInSwing[0])}
                       </span>
                     )}
@@ -265,7 +271,8 @@ export default function Economy({ k, D, open }: { k: string; D: Report; open: (t
         </motion.section>
 
         <motion.section variants={item} className="card p-5">
-          <h2 className="mb-2 font-semibold">Урон по зданиям</h2>
+          <h2 className="font-semibold">Урон героев по зданиям</h2>
+          <p className="mb-2 text-[12px] text-dim">То, что снесли крипы, сюда не входит.</p>
           <div className="flex justify-between text-xl font-bold">
             <span className="text-good">{fmt(teamTowerDmg)}</span>
             <span className="text-bad">{fmt(enemyTowerDmg)}</span>

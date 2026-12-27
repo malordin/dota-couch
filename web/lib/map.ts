@@ -4,6 +4,7 @@ import { MAP_FORTS, MAP_ROSHAN, MAP_TOWERS } from "./buildings";
 import { drawGround, drawOverlay, drawTop, type Marker } from "./effects";
 import { MAP_BOUNDS, deathsIn, killText } from "./fight";
 import { drawFeed, drawHits, hits } from "./hits";
+import type { Move } from "./replay";
 
 /** Pinned to one commit, so the picture always matches MAP_BOUNDS. */
 export const MAP_IMAGE =
@@ -33,6 +34,7 @@ type Options = {
   casts: Cast[];
   /** Slots of the heroes who take part; nobody else is drawn in zoomed modes. */
   show: Set<number>;
+  moves?: Move[];
   view: [number, number, number, number];
   showMinimap?: boolean;
   showAllHeroes?: boolean;
@@ -156,6 +158,49 @@ function drawTrails(g: CanvasRenderingContext2D, o: Options, x: (v: number) => n
   }
 }
 
+/** Where the player was dragged from: a dashed arrow along the way, kept for a moment after. */
+function drawCarried(g: CanvasRenderingContext2D, o: Options, x: (v: number) => number, y: (v: number) => number) {
+  for (const m of o.moves ?? []) {
+    if (o.T < m.t || o.T > m.end + 2.5) continue;
+    const path = o.W.frames.filter((f) => f.t > m.t && f.t <= Math.min(o.T, m.end + 0.1)).map((f) => f.units[o.D.player]);
+    if (!path.length) continue;
+    const last = path[path.length - 1];
+    const [sx, sy] = [x(m.from[0]), y(m.from[1])];
+    const [ex, ey] = [x(last[1]), y(last[2])];
+    g.save();
+    g.strokeStyle = g.fillStyle = "#ffb347";
+    g.shadowColor = "#000";
+    g.shadowBlur = 6;
+    g.lineWidth = 4;
+    g.lineCap = "round";
+    g.setLineDash([9, 8]);
+    g.beginPath();
+    g.moveTo(sx, sy);
+    for (const q of path) g.lineTo(x(q[1]), y(q[2]));
+    g.stroke();
+    g.setLineDash([]);
+    // Where you stood.
+    g.lineWidth = 2.5;
+    g.beginPath();
+    g.arc(sx, sy, 9, 0, Math.PI * 2);
+    g.stroke();
+    if (Math.hypot(ex - sx, ey - sy) > 40) {
+      const angle = Math.atan2(ey - sy, ex - sx);
+      // Stops short of the portrait, which would cover the head of the arrow.
+      const [hx, hy] = [ex - Math.cos(angle) * 30, ey - Math.sin(angle) * 30];
+      g.beginPath();
+      g.moveTo(hx + Math.cos(angle) * 9, hy + Math.sin(angle) * 9);
+      g.lineTo(hx + Math.cos(angle + 2.5) * 13, hy + Math.sin(angle + 2.5) * 13);
+      g.lineTo(hx + Math.cos(angle - 2.5) * 13, hy + Math.sin(angle - 2.5) * 13);
+      g.fill();
+    }
+    g.font = "800 12px sans-serif";
+    g.textAlign = "center";
+    g.fillText(m.verb + (m.skill ? " · " + m.skill : ""), sx, sy + 26);
+    g.restore();
+  }
+}
+
 export function drawMap(canvas: HTMLCanvasElement, o: Options) {
   const rect = canvas.getBoundingClientRect();
   const ratio = Math.min(window.devicePixelRatio, 2);
@@ -262,9 +307,13 @@ export function drawMap(canvas: HTMLCanvasElement, o: Options) {
     }
   }
 
+  const padLeft = baseRadius + 24;
+  const padRight = baseRadius + (w < 520 ? 36 : 56);
+  const padTop = baseRadius + 32;
+  const padBottom = baseRadius + 32;
   for (const a of markers) {
-    a.u = Math.min(w - baseRadius - 8, Math.max(baseRadius + 8, a.u));
-    a.v = Math.min(h - baseRadius - 18, Math.max(baseRadius + 24, a.v));
+    if (w > padLeft + padRight) a.u = Math.min(w - padRight, Math.max(padLeft, a.u));
+    if (h > padTop + padBottom) a.v = Math.min(h - padBottom, Math.max(padTop, a.v));
   }
 
   const drawn: Marker[] = [];
@@ -336,6 +385,7 @@ export function drawMap(canvas: HTMLCanvasElement, o: Options) {
     g.restore();
   }
 
+  drawCarried(g, o, x, y); // over the portraits: the start is often under your own
   drawOverlay(scene, drawn);
   drawTop(scene);
   drawHits(g, D, hits(D, o.W, o.T), o.T, drawn, (i) => [x(units[i][1]), y(units[i][2])]);

@@ -85,7 +85,7 @@ with sync_playwright() as pw:
     page.click("#tab-why")
     expect(page.get_by_text("Где сломалась игра")).to_be_visible()
     expect(page.get_by_text("Тайминги ключевых слотов")).to_be_visible()
-    expect(page.get_by_role("heading", name="Твой нетворс против")).to_be_visible()
+    expect(page.get_by_role("heading", name="Заработанное золото")).to_be_visible()
     page.get_by_role("button", name="Команда vs враги").click()
     expect(page.get_by_role("heading", name="Преимущество команды по золоту")).to_be_visible()
     page.click("#tab-blame")

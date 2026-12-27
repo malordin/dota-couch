@@ -1,6 +1,6 @@
 """What goes wrong again and again, counted from the player's own replays. No model: only what the replay shows."""
 
-import json, math, threading, time
+import json, logging, math, threading, time
 
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse
@@ -202,8 +202,84 @@ def keep_up():
         try:
             update()
         except Exception as e:
-            print("Habits failed:", type(e).__name__)
+            logging.getLogger("coach").warning("Habits failed", exc_info=True)
         time.sleep(120)
+
+
+def alone(key):
+    """Per-slot death times where no living teammate was within 1200 and >= 2 living enemies within 1800."""
+    txt = DATA / (key + ".txt")
+    if not txt.exists():
+        return None
+    report = json.loads((DATA / (key + ".report")).read_text())
+    idx = report["player"]
+    players = report.get("players") or []
+    by_slot = {s: [int(t) for t, _ in players[s].get("dead") or []] for s in range(min(10, len(players)))}
+    wanted = {t - n for ts in by_slot.values() for t in ts for n in range(9)}
+    seen = {}
+    if wanted:
+        with txt.open() as f:
+            for line in f:
+                if not line.startswith("T "):
+                    continue
+                second = int(line.split(" ", 2)[1]) // 1000
+                if second not in wanted or second in seen:
+                    continue
+                shot = frame(line.split(), idx)
+                if shot:
+                    seen[second] = shot["units"]
+    out = {}
+    for slot in range(10):
+        found = []
+        for t in by_slot.get(slot, []):
+            # Prefer 3 s before death, then nearest earlier second in t-8..t where this hero is alive.
+            units = None
+            for s in (*range(t - 3, t - 9, -1), t - 2, t - 1, t):
+                u = seen.get(s)
+                if u and len(u) > slot and not u[slot][6]:
+                    units = u
+                    break
+            if not units:
+                continue
+            me = units[slot]
+            my_half = slot < 5
+            allies = sum(
+                1
+                for n in range(10)
+                if n != slot and (n < 5) == my_half and not units[n][6] and math.dist(units[n][1:3], me[1:3]) <= 1200
+            )
+            enemies = sum(
+                1
+                for n in range(10)
+                if (n < 5) != my_half and not units[n][6] and math.dist(units[n][1:3], me[1:3]) <= 1800
+            )
+            if allies == 0 and enemies >= 2:
+                found.append(t)
+        out[str(slot)] = sorted(found)
+    return out
+
+
+def alone_of(key):
+    """Cached solo outnumbered deaths per player slot, or None when no replay file exists."""
+    path = DATA / (key + ".alone")
+    report = DATA / (key + ".report")
+    if not ((DATA / (key + ".txt")).exists() and report.exists()):
+        return None
+    # Parsing by OpenDota rewrites the report and brings the deaths: an older cache is then worthless.
+    if path.exists() and path.stat().st_mtime >= report.stat().st_mtime:
+        return json.loads(path.read_text())
+    found = alone(key)
+    if found is not None:
+        store(path, found)
+    return found
+
+
+async def alone_deaths(req):
+    """Per-hero solo outnumbered death times, or null when no replay file exists."""
+    key = req.query_params.get("key", "")
+    if not key.replace("-", "").isdigit() or not (DATA / (key + ".report")).exists():
+        return JSONResponse({"error": "Сначала импортируй матч"}, 400)
+    return JSONResponse(await run_in_threadpool(alone_of, key), headers={"Cache-Control": "no-store"})
 
 
 async def fight_deaths(req):
@@ -219,6 +295,32 @@ async def fight_deaths(req):
         ]
 
     return JSONResponse(await run_in_threadpool(read))
+
+
+# Intermediate slots that are real power spikes on their own even when upgraded later.
+KEY_SLOTS = frozenset({
+    "diffusal_blade",
+    "maelstrom",
+    "invis_sword",
+    "blink",
+    "sange",
+    "yasha",
+    "kaya",
+    "lesser_crit",
+    "orchid",
+    "force_staff",
+    "dragon_lance",
+    "echo_sabre",
+    "cyclone",
+    "rod_of_atos",
+    "basher",
+    "ghost",
+    "aether_lens",
+    "mekansm",
+    "arcane_boots",
+    "vanguard",
+    "phylactery",
+})
 
 
 def match_data(key):
@@ -245,10 +347,12 @@ def match_data(key):
             if cost < 1400 or not (info.get("created") or item in ("blink", "aghanims_shard", "ghost")):
                 continue
             bought.setdefault(item, {**named(item), "cost": cost, "time": int(entry.get("time") or 0)})
-        # Kaya and Sange that became Kaya and Sange say nothing on their own.
+        # Drop intermediate parts unless the player actually played with a key power-spike slot before upgrading.
+        bought_times = {item: entry["time"] for item, entry in bought.items()}
         for item in list(bought):
-            for part in shop[item].get("components") or []:
-                bought.pop(part, None)
+            for part in shop.get(item, {}).get("components") or []:
+                if part in bought and not (part in KEY_SLOTS and bought_times[item] - bought[part]["time"] >= 60):
+                    bought.pop(part, None)
         players.append(
             {
                 "networth_t": p.get("gold_t") or [],
@@ -278,6 +382,7 @@ async def match_details(req):
 
 
 def install(app):
+    app.router.routes.insert(0, Route("/alone", alone_deaths))
     app.router.routes.insert(0, Route("/deaths", fight_deaths))
     app.router.routes.insert(0, Route("/api/details", match_details))
     threading.Thread(target=keep_up, daemon=True).start()

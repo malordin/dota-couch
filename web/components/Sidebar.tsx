@@ -73,15 +73,17 @@ export default function Sidebar({ name, avatar, games, current, importing, pick,
         >
           <Icon name="play" size={15} fill /> Помощь в игре
         </button>
-        <button id="new" className="btn w-full" onClick={add}>
-          <Icon name="plus" /> Добавить матч
-        </button>
-        <button id="refresh" className="btn w-full" onClick={refresh} disabled={refreshing}>
-          <span className={refreshing ? "animate-spin" : ""}>
-            <Icon name="refresh" size={16} />
-          </span>
-          Обновить список
-        </button>
+        <div className="grid grid-cols-2 gap-2">
+          <button id="new" className="btn px-2" onClick={add} title="Добавить матч по номеру">
+            <Icon name="plus" /> Добавить
+          </button>
+          <button id="refresh" className="btn px-2" onClick={refresh} disabled={refreshing} title="Обновить список матчей">
+            <span className={refreshing ? "animate-spin" : ""}>
+              <Icon name="refresh" size={16} />
+            </span>
+            Обновить
+          </button>
+        </div>
       </div>
       {importing && (
         <p className="flex items-center gap-2 px-4 py-1 text-[13px] text-dim">
@@ -117,7 +119,9 @@ export default function Sidebar({ name, avatar, games, current, importing, pick,
                 <span className="relative min-w-0 flex-1">
                   <span className="flex items-center gap-1.5 text-[14px] font-semibold">
                     <span className="truncate">{g.hero}</span>
-                    {g.reviewed && <i className="h-1.5 w-1.5 shrink-0 rounded-full bg-accent" title="Есть разбор" />}
+                    {g.reviewed && (
+                      <span className="shrink-0 rounded bg-accent-soft px-1 text-[10px] font-semibold text-accent">разбор</span>
+                    )}
                   </span>
                   <span className="block truncate text-[12px] text-dim">
                     {g.won ? "Победа" : "Поражение"}

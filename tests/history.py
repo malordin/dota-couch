@@ -16,6 +16,8 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 import chat
+import gsi
+import past
 import live
 import replay
 
@@ -25,8 +27,8 @@ def wipe():
         for f in live.DATA.glob(pat):
             f.unlink(missing_ok=True)
     chat.reset(live.KEY)
-    live.journal.update(match="", events=[], seen=0.0)
-    live.game.clear()
+    gsi.journal.update(match="", events=[], seen=0.0)
+    gsi.game.clear()
 
 
 def make_report(mid, slot, hero, start, duration, won=True):
@@ -55,16 +57,16 @@ async def main():
     now = int(time.time())
 
     # 1. Filing by GSI recency: <= 10 min goes to match, > 10 min or "0"/non-digits goes to unfiled.
-    live.journal.update(match="1001", events=[], seen=now - 300)
-    assert live.active_match(now) == "1001", "recent match within 10 minutes is active"
-    live.archive(live.active_match(now), [{"role": "user", "text": "что брать?", "clock": 600, "at": now - 200}, {"role": "coach", "text": "КУПИТЬ: BKB", "at": now - 200}])
+    gsi.journal.update(match="1001", events=[], seen=now - 300)
+    assert gsi.active_match(now) == "1001", "recent match within 10 minutes is active"
+    gsi.archive(gsi.active_match(now), [{"role": "user", "text": "что брать?", "clock": 600, "at": now - 200}, {"role": "coach", "text": "КУПИТЬ: BKB", "at": now - 200}])
     assert (live.DATA / "1001.live").exists() and not (live.DATA / "unfiled.live").exists()
 
-    live.journal.update(match="1001", events=[], seen=now - 700)
-    assert live.active_match(now) == "", "stale match (>10 min) is no longer active"
-    live.archive(live.active_match(now), [{"role": "user", "text": "кто против drow?", "clock": None, "at": now - 100}, {"role": "coach", "text": "БРАТЬ: Mars", "at": now - 100}])
-    live.archive("0", [{"role": "user", "text": "лобби", "clock": None, "at": now - 50}, {"role": "coach", "text": "ок", "at": now - 50}])
-    live.archive("not-digits", [{"role": "user", "text": "странный id", "clock": None, "at": now - 40}, {"role": "coach", "text": "ок", "at": now - 40}])
+    gsi.journal.update(match="1001", events=[], seen=now - 700)
+    assert gsi.active_match(now) == "", "stale match (>10 min) is no longer active"
+    gsi.archive(gsi.active_match(now), [{"role": "user", "text": "кто против drow?", "clock": None, "at": now - 100}, {"role": "coach", "text": "БРАТЬ: Mars", "at": now - 100}])
+    gsi.archive("0", [{"role": "user", "text": "лобби", "clock": None, "at": now - 50}, {"role": "coach", "text": "ок", "at": now - 50}])
+    gsi.archive("not-digits", [{"role": "user", "text": "странный id", "clock": None, "at": now - 40}, {"role": "coach", "text": "ок", "at": now - 40}])
     unfiled = chat._read_live(live.DATA / "unfiled.live")["messages"]
     assert len(unfiled) == 6, unfiled
 
@@ -73,7 +75,7 @@ async def main():
     # Add an unfiled exchange inside match 1001's window, and one outside it.
     in_window = now - 7200 + 300
     out_window = now - 7200 - 1200
-    live.archive("", [
+    gsi.archive("", [
         {"role": "user", "text": "до руны", "clock": None, "at": in_window},
         {"role": "coach", "text": "СЕЙЧАС: стой аккуратно", "at": in_window},
         {"role": "user", "text": "совсем старое", "clock": None, "at": out_window},
@@ -86,6 +88,11 @@ async def main():
     assert texts.index("до руны") < texts.index("что брать?"), "sorted by wall clock"
     assert (live.DATA / "unfiled.live").exists(), "unfiled file must not be moved or deleted"
     assert len(chat._read_live(live.DATA / "unfiled.live")["messages"]) == 10, "unfiled file stays intact"
+    # Asked in a bot game just before: inside the window, but no part of the real match.
+    gsi.game.update(state={"match": "0"}, received=time.time())
+    gsi.archive("", [{"role": "user", "text": "в лобби с ботами", "clock": None, "at": in_window}, {"role": "coach", "text": "за Riki", "at": in_window}])
+    gsi.game.clear()
+    assert "за Riki" not in [m["text"] for m in chat.played(key_1001)["messages"]]
 
     # 3. Old .live files without `at` keep working.
     old_key = make_report(999, 1, "Axe", start=now - 90000, duration=1500)
@@ -104,7 +111,7 @@ async def main():
         {"role": "user", "text": "из матча 1001", "match": "1001", "at": now - 60},
         {"role": "coach", "text": "ответ", "at": now - 60},
     ])
-    live.journal.update(match="1002", events=[], seen=now)
+    gsi.journal.update(match="1002", events=[], seen=now)
     # Busy: must NOT reset.
     live.chat.running[live.KEY] = object()
     assert live.maybe_reset(now) is False
@@ -131,8 +138,8 @@ async def main():
     assert len(chat.history(live.KEY)) == 2
 
     # 5. History endpoint lists past games newest first and returns one game's messages.
-    live.archive("2002", [{"role": "user", "text": "не импортированный", "clock": 300, "at": now - 10}, {"role": "coach", "text": "СЕЙЧАС: фарми", "at": now - 10}])
-    app = Starlette(routes=[Route("/live/history", live.history_route)])
+    gsi.archive("2002", [{"role": "user", "text": "не импортированный", "clock": 300, "at": now - 10}, {"role": "coach", "text": "СЕЙЧАС: фарми", "at": now - 10}])
+    app = Starlette(routes=[Route("/live/history", past.history_route)])
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
         items = (await client.get("/live/history")).json()
         mids = [x["match"] for x in items]

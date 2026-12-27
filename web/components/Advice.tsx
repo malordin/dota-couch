@@ -19,7 +19,7 @@ export default function Advice({ messages, open, review }: Props) {
     <motion.section id="advice" variants={stagger} initial="hidden" animate="shown" className="grid max-w-[960px] gap-4">
       <div className="flex flex-wrap items-center justify-between gap-3">
         <p className="text-[14px] text-dim">Советы тренера во время этой игры. Нажми на время, чтобы открыть повтор.</p>
-        <button id="review-advice" type="button" className="btn btn-primary" onClick={review}>
+        <button id="review-advice" type="button" className="btn" onClick={review}>
           Разобрать эти советы с тренером
         </button>
       </div>
@@ -38,7 +38,8 @@ export default function Advice({ messages, open, review }: Props) {
                   <button
                     type="button"
                     className="time font-mono text-[15px]"
-                    onClick={() => open(clock)}
+                    // A few seconds before the question: at the very second of a death there is nothing left to see.
+                    onClick={() => open(Math.max(0, clock - 5))}
                     aria-label={"Открыть повтор на " + tm(clock)}
                   >
                     {tm(clock)}
@@ -73,7 +74,7 @@ export function AdviceNote({ messages, at, open }: { messages?: ChatMessage[]; a
   if (!picked) return null;
 
   const { blocks } = parseBlocks(picked.answer);
-  const shown = blocks.filter((b) => b.head === "СЕЙЧАС" || b.head === "КУПИТЬ");
+  const shown = blocks.filter((b) => b.head === "ПРИЧИНА" || b.head === "СЕЙЧАС" || b.head === "КУПИТЬ");
 
   return (
     <section id="advice-note" className="card p-4" aria-label="Тренер тогда сказал">

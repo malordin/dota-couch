@@ -11,6 +11,8 @@ const H = 220;
 type Props = {
   D: Report;
   marks?: number[];
+  /** Legend label for the accent mark dots (shown only when marks is non-empty). */
+  marksLabel?: string;
   /** Optional custom minute-by-minute advantage array (e.g. player vs direct opponent). */
   series?: number[];
   /** Label shown in tooltip when hovering. */
@@ -19,7 +21,7 @@ type Props = {
 };
 
 /** Net worth advantage chart with clear axes, death markers on the curve and click-to-replay. */
-export default function GoldChart({ D, marks = [], series, seriesLabel, open }: Props) {
+export default function GoldChart({ D, marks = [], marksLabel, series, seriesLabel, open }: Props) {
   const [hover, setHover] = useState<number | null>(null);
   const id = useId().replaceAll(":", "");
   const data = series && series.length ? series : D.lead;
@@ -226,6 +228,12 @@ export default function GoldChart({ D, marks = [], series, seriesLabel, open }: 
           <i className="h-2.5 w-2.5 rounded-full border border-card bg-bad" />
           Красные точки на линии: твои смерти (клик откроет повтор)
         </span>
+        {marks.length > 0 && (
+          <span className="flex items-center gap-1.5">
+            <i className="h-2.5 w-2.5 rounded-full border border-card bg-accent" />
+            {marksLabel ?? "Синие точки: этапы из разбора"}
+          </span>
+        )}
         <span>Клик в любое место графика открывает эту минуту</span>
       </div>
     </div>

@@ -2,12 +2,14 @@
 import { AnimatePresence, motion } from "motion/react";
 import { useEffect, useRef, useState } from "react";
 import { request, type ChatMessage, type Game, type Report, type Status } from "@/lib/api";
+import { episodes } from "@/lib/episodes";
 import Advice from "./Advice";
 import Coach from "./Coach";
 import { Help, Import, Profile, historyText } from "./Dialogs";
 import Economy from "./Economy";
 import Live from "./Live";
 import MatchHeader, { TABS, type View } from "./MatchHeader";
+import Mistakes from "./Mistakes";
 import Players from "./Players";
 import Replay, { type Scene } from "./Replay";
 import Review from "./Review";
@@ -15,11 +17,38 @@ import Sidebar, { Logo } from "./Sidebar";
 import Verdict from "./Verdict";
 import { Icon } from "./ui";
 
-/** Where the replay opens when nothing was picked: just before the first death of the costliest swing. */
+/** Where the replay opens when nothing was picked: a player death in the costliest swing, else the best fight or death episode. */
 const startMoment = (D: Report) => {
-  const t = (D.swings[0]?.minute || 2) * 60;
-  const death = D.players[D.player].dead.find(([u]) => u >= t - 120 && u < t);
-  return death ? death[0] - 5 : t - 120;
+  const sw = D.swings[0];
+  if (sw) {
+    const t = sw.minute * 60;
+    const death = D.players[D.player].dead.find(([u]) => u >= t - 120 && u < t);
+    if (death) return Math.max(0, death[0] - 5);
+  }
+  const list = episodes(D);
+  if (list.length) {
+    if (sw) {
+      const center = sw.minute * 60 - 60;
+      const near = list
+        .filter((e) => Math.abs((e.from + e.to) / 2 - center) <= 180 && (e.died || e.lost.length > e.killed.length))
+        .sort(
+          (a, b) =>
+            Number(b.died) - Number(a.died) ||
+            Math.abs((a.from + a.to) / 2 - center) - Math.abs((b.from + b.to) / 2 - center),
+        );
+      if (near[0]) return near[0].open;
+    }
+    const ranked = [...list].sort(
+      (a, b) =>
+        Number(b.died && b.lost.length > b.killed.length) - Number(a.died && a.lost.length > a.killed.length) ||
+        Number(b.died) - Number(a.died) ||
+        Number(b.lost.length > b.killed.length) - Number(a.lost.length > a.killed.length) ||
+        Math.abs(b.gold) - Math.abs(a.gold) ||
+        b.lost.length + b.killed.length - (a.lost.length + a.killed.length),
+    );
+    return ranked[0].open;
+  }
+  return Math.max(0, (sw?.minute || 2) * 60 - 120);
 };
 const query = () => new URLSearchParams(location.search);
 const viewOf = (q: URLSearchParams): View => {
@@ -41,11 +70,19 @@ export default function App() {
   const [dialog, setDialog] = useState<"import" | "profile" | "help" | null>(null);
   const [coach, setCoach] = useState(false);
   const [menu, setMenu] = useState(false);
+  useEffect(() => {
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && setMenu(false);
+    addEventListener("keydown", esc);
+    return () => removeEventListener("keydown", esc);
+  }, []);
   const [live, setLive] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const key = match?.key ?? "";
   const D = match?.D;
+  useEffect(() => {
+    document.title = (live ? "В игре" : D ? D.players[D.player].hero : "") + (live || D ? " · " : "") + "Dota Coach";
+  }, [live, D]);
   const time = useRef(0);
   const current = useRef({ key, view });
   current.current = { key, view };
@@ -87,7 +124,6 @@ export default function App() {
       setMatch({ key: k, D: report });
       setView(next);
       setScene({ t, n: ++scenes.current });
-      document.title = report.players[report.player].hero + " · Dota Coach";
       if (mode !== "none") history[mode === "push" ? "pushState" : "replaceState"](null, "", url(k, next, t));
       scrollTo(0, 0);
     } catch (e) {
@@ -169,7 +205,8 @@ export default function App() {
     personal();
   }, [key]);
   useEffect(() => {
-    const timer = setInterval(() => !document.hidden && personal(), 4000);
+    // Not during a game: the live page asks for what it needs itself.
+    const timer = setInterval(() => !document.hidden && !new URLSearchParams(location.search).has("live") && personal(), 4000);
     return () => clearInterval(timer);
   }, []);
   useEffect(() => {
@@ -267,7 +304,7 @@ export default function App() {
 
   return (
     <>
-      <div className={"ambient" + (view === "watch" ? " still" : "")} aria-hidden="true">
+      <div className={"ambient" + (view === "watch" || live ? " still" : "")} aria-hidden="true">
         <i
           style={
             D
@@ -292,7 +329,19 @@ export default function App() {
           <Icon name="menu" />
         </button>
         <Logo />
-        <span className="w-10" />
+        {/* One tap to what is needed next: the coach on a match, the game help elsewhere. */}
+        {D && !live ? (
+          <button
+            id="ask"
+            className="grid h-10 w-10 place-items-center rounded-xl bg-[linear-gradient(120deg,#4d74f0,#7c5cf0)] text-white"
+            aria-label="Спросить тренера"
+            onClick={() => setCoach(true)}
+          >
+            <Icon name="chat" />
+          </button>
+        ) : (
+          <span className="w-10" />
+        )}
       </div>
 
       <AnimatePresence>
@@ -312,6 +361,13 @@ export default function App() {
               exit={{ x: "-100%" }}
               transition={{ type: "spring", stiffness: 340, damping: 36 }}
             >
+              <button
+                className="absolute top-4 right-3 z-10 grid h-10 w-10 place-items-center rounded-xl text-dim hover:bg-raised"
+                aria-label="Закрыть меню"
+                onClick={() => setMenu(false)}
+              >
+                <Icon name="close" />
+              </button>
               {sidebar}
             </motion.aside>
           </>
@@ -321,7 +377,7 @@ export default function App() {
       <main
         className={
           "relative z-10 px-4 pt-5 pb-24 transition-[padding] duration-300 sm:px-7 lg:pl-[312px] " +
-          (coach ? "2xl:pr-[458px]" : "")
+          (coach ? "xl:pr-[408px] 2xl:pr-[458px]" : "")
         }
       >
         <div className="mx-auto max-w-[1320px]">
@@ -346,6 +402,7 @@ export default function App() {
                 view={view}
                 tab={tab}
                 ask={() => setCoach(true)}
+                asked={coach}
                 other={games?.find((g) => g.key === key)?.other}
                 hasAdvice={advice.length > 0}
                 remove={remove}
@@ -358,6 +415,7 @@ export default function App() {
               >
                 {view === "analysis" && (
                   <Review
+                    k={key}
                     D={D}
                     status={status}
                     open={open}
@@ -365,7 +423,15 @@ export default function App() {
                     settings={() => setDialog("profile")}
                   />
                 )}
-                {view === "verdict" && <Verdict key={key} D={D} />}
+                {view === "mistakes" && (
+                  <Mistakes
+                    key={key}
+                    k={key}
+                    review={status?.ai?.state === "ready" ? status.ai.text : undefined}
+                    open={open}
+                  />
+                )}
+                {view === "verdict" && <Verdict key={key} k={key} D={D} open={open} />}
                 {view === "watch" && (
                   <Replay
                     key={key}
@@ -416,19 +482,6 @@ export default function App() {
         </div>
       </main>
 
-      {D && !coach && !live && (
-        <motion.button
-          id="ask"
-          aria-label="Спросить тренера"
-          className="btn btn-primary fixed right-4 bottom-4 z-30 h-14 w-14 rounded-full p-0 lg:hidden"
-          initial={{ scale: 0.6, opacity: 0 }}
-          animate={{ scale: 1, opacity: 1 }}
-          whileHover={{ y: -3 }}
-          onClick={() => setCoach(true)}
-        >
-          <Icon name="chat" size={24} />
-        </motion.button>
-      )}
       <AnimatePresence>
         {D && coach && (
           <Coach
@@ -467,7 +520,9 @@ export default function App() {
       </AnimatePresence>
 
       {dialog === "import" && <Import close={() => setDialog(null)} add={add} />}
-      {dialog === "profile" && <Profile status={status} close={() => setDialog(null)} call={(op) => personal(op)} />}
+      {dialog === "profile" && (
+        <Profile status={status} close={() => setDialog(null)} call={(op) => personal(op)} onModel={() => personal()} />
+      )}
       {dialog === "help" && <Help close={() => setDialog(null)} />}
     </>
   );

@@ -1,5 +1,5 @@
 /** Turns a raw replay window into the guided steps, the full log and the control bands. */
-import type { Frame, LogEvent, Report, Window } from "./api";
+import { request, type Frame, type LogEvent, type Report, type Window } from "./api";
 import { plural, tm } from "./format";
 
 export type Step = {
@@ -75,9 +75,99 @@ export const hard = (flags: string[]) => flags.find((x) => HARD.includes(x));
 
 const objectName = (skill: string) => (skill === "Шива" ? "Шиву" : "«" + skill + "»");
 
+const ITEM_FALLBACK: Record<string, string> = {
+  invis_sword: "Shadow Blade",
+  silver_edge: "Silver Edge",
+  sheepstick: "Scythe of Vyse",
+  cyclone: "Eul's Scepter of Divinity",
+  wind_waker: "Wind Waker",
+  sphere: "Linken's Sphere",
+  bfury: "Battle Fury",
+  lesser_crit: "Crystalys",
+  greater_crit: "Daedalus",
+  assault: "Assault Cuirass",
+  pipe: "Pipe of Insight",
+  vladmir: "Vladmir's Offering",
+  manta: "Manta Style",
+  orchid: "Orchid Malevolence",
+  bloodthorn: "Bloodthorn",
+  skadi: "Eye of Skadi",
+  heart: "Heart of Tarrasque",
+  ultimate_scepter: "Aghanim's Scepter",
+  aghanims_shard: "Aghanim's Shard",
+  black_king_bar: "Black King Bar",
+  blade_mail: "Blade Mail",
+  force_staff: "Force Staff",
+  hurricane_pike: "Hurricane Pike",
+  glimmer_cape: "Glimmer Cape",
+  aeon_disk: "Aeon Disk",
+  refresher: "Refresher Orb",
+  diffusal_blade: "Diffusal Blade",
+  disperser: "Disperser",
+  nullifier: "Nullifier",
+  abyssal_blade: "Abyssal Blade",
+  ethereal_blade: "Ethereal Blade",
+  crimson_guard: "Crimson Guard",
+  guardian_greaves: "Guardian Greaves",
+  mekansm: "Mekansm",
+  satanic: "Satanic",
+  armlet: "Armlet of Mordiggian",
+  hand_of_midas: "Hand of Midas",
+  heavens_halberd: "Heaven's Halberd",
+  rod_of_atos: "Rod of Atos",
+  gungir: "Gleipnir",
+  spirit_vessel: "Spirit Vessel",
+  urn_of_shadows: "Urn of Shadows",
+  solar_crest: "Solar Crest",
+  ghost: "Ghost Scepter",
+  sange_and_yasha: "Sange and Yasha",
+  kaya_and_sange: "Kaya and Sange",
+  yasha_and_kaya: "Yasha and Kaya",
+  devastator: "Parasma",
+  angels_demise: "Khanda",
+  travel_boots: "Boots of Travel",
+  travel_boots_2: "Boots of Travel 2",
+  overwhelming_blink: "Overwhelming Blink",
+  swift_blink: "Swift Blink",
+  arcane_blink: "Arcane Blink",
+  dust: "Dust of Appearance",
+  smoke_of_deceit: "Smoke of Deceit",
+};
+
+const loadedNames: Record<string, string> = {};
+let namesLoading: Promise<void> | undefined;
+
+/** Loads official item and ability display names from /live/names once per page. */
+export function loadItemNames(): Promise<void> {
+  return (namesLoading ??= request<Record<string, string>>("/live/names")
+    .then((dict) => {
+      for (const [dname, url] of Object.entries(dict)) {
+        const m = url.match(/\/(items|abilities)\/([^/?#]+)\.png/i);
+        if (!m) continue;
+        const kind = m[1].toLowerCase();
+        const key = m[2].toLowerCase();
+        if (kind === "items") {
+          loadedNames["item_" + key] = dname;
+          if (!loadedNames[key]) loadedNames[key] = dname;
+        } else if (!loadedNames[key]) {
+          loadedNames[key] = dname;
+        }
+      }
+    })
+    .catch(() => {
+      namesLoading = undefined;
+    }));
+}
+
 export function label(D: Report, value: string): string {
   let s = String(value || "").replace(/^(Ability_|Item_|modifier_)/, "");
   if (NAMES[s]) return NAMES[s];
+  const snake = s.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  const bare = snake.replace(/^item_/, "");
+  if (loadedNames[snake]) return loadedNames[snake];
+  if (loadedNames["item_" + bare]) return loadedNames["item_" + bare];
+  if (ITEM_FALLBACK[bare]) return ITEM_FALLBACK[bare];
+  if (loadedNames[bare]) return loadedNames[bare];
   const unit = D.players.map((p) => p.unit.slice(14)).find((x) => s.toLowerCase().startsWith(x + "_"));
   if (unit) s = s.slice(unit.length + 1);
   return s
@@ -320,6 +410,71 @@ export function buildEpisode(D: Report, W: Window, startAt: number, endAt: numbe
 
   return { steps, events: all.sort((a, b) => a.t - b.t), bands, snap };
 }
+
+/** Effects that drag the hero somewhere: modifier, what happened to you, what did it. */
+const CARRIED: [RegExp, string, string][] = [
+  [/magnataur_skewer_impact$/, "увезли", "Skewer"],
+  [/magnataur_horn_toss$/, "перекинули", "Horn Toss"],
+  [/magnataur_shockwave_pull$/, "притянули", "Shockwave"],
+  [/batrider_flaming_lasso$/, "увезли", "Flaming Lasso"],
+  [/item_harpoon_pull$/, "притянули", "Harpoon"],
+  [/item_forcestaff_active$/, "передвинули", "Force Staff"],
+  [/item_hurricane_pike_active/, "отбросили", "Hurricane Pike"],
+  [/pudge_meat_hook$/, "притянули", "Meat Hook"],
+  [/dark_seer_vacuum$/, "стянули", "Vacuum"],
+  [/enigma_black_hole_pull/, "затянули", "Black Hole"],
+  [/mars_spear_impale$/, "увезли", "Spear"],
+  [/earth_spirit_geomagnetic_grip$/, "притянули", "Geomagnetic Grip"],
+  [/electric_vortex_pull$/, "притянули", "Electric Vortex"],
+  [/invoker_deafening_blast_knockback$/, "отбросили", "Deafening Blast"],
+  [/spiritbreaker_greater_bash_knockback$/, "отбросили", "Bash"],
+  [/drowranger_wave_of_silence_knockback$/, "отбросили", "Gust"],
+  [/tiny_toss$/, "швырнули", "Toss"],
+  [/marci_grapple_victim_motion$/, "перебросили", "Dispose"],
+  [/rubick_telekinesis$/, "перенесли", "Telekinesis"],
+  [/knockback/, "отбросили", ""],
+];
+
+export type Move = {
+  t: number;
+  end: number;
+  by: number;
+  verb: string;
+  skill: string;
+  from: [number, number];
+  dist: number;
+};
+
+/** When someone else moved the player: the game records it as an effect, the positions show how far. */
+export function carries(D: Report, W: Window): Move[] {
+  const me = D.players[D.player].unit.slice(14);
+  const at = (t: number) => W.frames[sample(W.frames, t)].units[D.player];
+  const moves: Move[] = [];
+  for (const [t, kind, a, b, n] of W.events) {
+    if (kind !== "MODIFIER_ADD" || b !== me || a === me) continue;
+    const rule = CARRIED.find((x) => x[0].test(n));
+    if (!rule) continue;
+    const removed = W.events.find((e) => e[1] === "MODIFIER_REMOVE" && e[3] === me && e[4] === n && e[0] >= t);
+    const end = Math.min(t + 3, removed ? removed[0] : t + 1);
+    const from = at(t);
+    const to = at(end + 0.1);
+    const dist = Math.round(Math.hypot(to[1] - from[1], to[2] - from[2]) / 50) * 50;
+    // Short nudges aren't news, and a jump across the map is a respawn or a teleport.
+    if (dist < 200 || dist > 2500) continue;
+    moves.push({
+      t,
+      end,
+      by: D.players.findIndex((p) => p.unit === "npc_dota_hero_" + a),
+      verb: rule[1],
+      skill: rule[2],
+      from: [from[1], from[2]],
+      dist,
+    });
+  }
+  return moves;
+}
+
+export const moveText = (m: Move) => `Тебя ${m.verb}${m.skill ? " " + m.skill : ""} на ${m.dist}`;
 
 export function buttonIcon(D: Report, button: string): string[] {
   let a = button.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();

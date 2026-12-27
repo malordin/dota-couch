@@ -14,6 +14,18 @@ type Category = {
   say: (p: Player, share: number, fights: number) => string;
 };
 
+export type AloneMap = Record<string, number[]>;
+export type DeathChip = { t: number; empty: boolean; alone: boolean };
+
+/** Deduplicates empty and solo-outnumbered death timestamps into one sorted list. */
+export function deathChips(empty: number[], alone: number[] | null): DeathChip[] {
+  const emptySet = new Set(empty);
+  const aloneSet = new Set(alone ?? []);
+  return [...new Set([...emptySet, ...aloneSet])]
+    .sort((a, b) => a - b)
+    .map((t) => ({ t, empty: emptySet.has(t), alone: aloneSet.has(t) }));
+}
+
 /** Their ultimate exists to take the last hit, so many kills for little damage is their job. */
 const FINISHERS = /_(axe|necrolyte|lion|lina)$/;
 
@@ -93,8 +105,13 @@ export const CATEGORIES: Category[] = [
     name: "Лечение и танк",
     color: "var(--cat-save)",
     weight: { core: 5, support: 10 },
-    values: [(p) => (p.hero_healing ?? 0) * 3 + (p.damage_taken ?? 0) * 0.3],
-    say: (p) => `вылечил ${fmt(p.hero_healing ?? 0)}, принял на себя ${fmt(p.damage_taken ?? 0)}`,
+    // Divide damage taken by lives so dying repeatedly does not earn points.
+    values: [(p) => p.hero_healing ?? 0, (p) => (p.damage_taken ?? 0) / (p.deaths + 1)],
+    say: (p) => {
+      const perLife = Math.round((p.damage_taken ?? 0) / (p.deaths + 1));
+      const heal = p.hero_healing ?? 0;
+      return heal ? `вылечил ${fmt(heal)}, впитал ${fmt(perLife)} за жизнь` : `впитал ${fmt(perLife)} урона за жизнь`;
+    },
   },
 ];
 
@@ -109,18 +126,43 @@ export type Rating = {
   penalties: [string, number][];
   good: string[];
   bad: string[];
+  /** Empty death times computed from the report. */
+  empty: number[];
+  /** Solo outnumbered death times from the replay, or null if unavailable. */
+  alone: number[] | null;
+  /** True when any death reason was added to bad. */
+  deathFlag: boolean;
 };
 
 const times = (n: number) => `${n} ${plural(n, "раз", "раза", "раз")}`;
 
+/** Death times where no teammate died in [t-15, t) and no enemy died in [t-15, t+15]. */
+export function emptyDeaths(D: Report, slot: number): number[] {
+  const hero = D.players[slot];
+  if (!hero) return [];
+  const ally = D.players.filter((p) => p.ally === hero.ally).flatMap((p) => p.dead.map(([t]) => t));
+  const enemy = D.players.filter((p) => p.ally !== hero.ally).flatMap((p) => p.dead.map(([t]) => t));
+  return hero.dead
+    .map(([t]) => t)
+    .filter((t) => !ally.some((u) => u >= t - 15 && u < t) && !enemy.some((v) => v >= t - 15 && v <= t + 15))
+    .sort((a, b) => a - b);
+}
+
 /** One team, best first. Everything is measured against the average teammate. */
-export function rate(D: Report, ally: boolean): Rating[] {
+export function rate(D: Report, ally: boolean, aloneMap?: AloneMap | null): Rating[] {
   const team = D.players.map((p, slot) => ({ p, slot })).filter((x) => x.p.ally === ally);
   const total = (f: (p: Player) => number) => team.reduce((sum, x) => sum + f(x.p), 0);
   const totals = CATEGORIES.map((c) => c.values.map(total));
-  const deaths = total((p) => p.deaths) / team.length;
+  const totalDeaths = total((p) => p.deaths);
+  const deaths = totalDeaths / team.length;
   const kills = total((p) => p.fight_kills ?? 0);
   const damage = total((p) => p.fight_damage ?? 0);
+  const emptyBySlot = new Map(team.map(({ slot }) => [slot, emptyDeaths(D, slot)]));
+  const avgEmpty = [...emptyBySlot.values()].reduce((sum, list) => sum + list.length, 0) / team.length;
+  const hasAlone = Boolean(aloneMap);
+  const avgAlone = hasAlone
+    ? team.reduce((sum, x) => sum + (aloneMap![String(x.slot)]?.length ?? 0), 0) / team.length
+    : 0;
 
   return team
     .map(({ p, slot }) => {
@@ -135,8 +177,11 @@ export function rate(D: Report, ally: boolean): Rating[] {
 
       const penalties: [string, number][] = [];
       // A core's death costs the team more than a support's.
-      const dying = deaths ? (role === "core" ? 30 : 15) * (p.deaths / deaths - 1) : 0;
-      penalties.push(["смерти", dying]);
+      const dying = deaths ? (role === "core" ? 30 : 20) * (p.deaths / deaths - 1) : 0;
+      penalties.push([dying < 0 ? "мало смертей" : "смерти", dying]);
+      const empty = emptyBySlot.get(slot) ?? [];
+      const emptyPen = 3 * Math.max(0, empty.length - avgEmpty);
+      if (emptyPen > 0) penalties.push(["пустые смерти", emptyPen]);
       const odd = p.odd_items ?? [];
       const wasted = wastedGold(p);
       if (wasted) penalties.push(["сборку", Math.min(35, (50 * wasted) / Math.max(1, p.net_worth))]);
@@ -150,19 +195,19 @@ export function rate(D: Report, ally: boolean): Rating[] {
         return CATEGORIES[i].say(p, all ? Math.round((100 * CATEGORIES[i].values[0](p)) / all) : 0, D.fights.length);
       };
       // Blame and praise only what the role is there for.
-      const counted = CATEGORIES.map((_, i) => i).filter((i) => CATEGORIES[i].weight[role] && totals[i][0]);
+      const counted = CATEGORIES.map((_, i) => i).filter((i) => CATEGORIES[i].weight[role] && totals[i].some((t) => t > 0));
       const good = counted
         .filter((i) => relative[i] >= 1.15)
         .sort((a, b) => parts[b] - parts[a])
         .slice(0, 3)
         .map(phrase);
-      if (deaths && p.deaths < deaths * 0.7) good.push(`умер всего ${times(p.deaths)}`);
+      if (deaths && p.deaths < deaths * 0.7)
+        good.push(p.deaths === 0 ? "ни разу не умер" : `умер всего ${times(p.deaths)}`);
       const bad = counted
         .filter((i) => ["fight", "join", "damage", "farm", "vision"].includes(CATEGORIES[i].id) && relative[i] <= 0.75)
         .sort((a, b) => CATEGORIES[b].weight[role] * (1 - relative[b]) - CATEGORIES[a].weight[role] * (1 - relative[a]))
         .slice(0, 3)
         .map(phrase);
-      if (deaths && p.deaths > deaths * 1.2) bad.unshift(`умер ${times(p.deaths)}, больше среднего по команде`);
       if (vulture)
         bad.unshift(
           `забрал ${Math.round(100 * taken)}% убийств в драках, а урона там нанёс ${Math.round(100 * dealt)}%: добивал`,
@@ -172,8 +217,20 @@ export function rate(D: Report, ally: boolean): Rating[] {
           odd.map(([name, , why]) => name + (why ? ": " + why : "")).join("; ") + ` (${fmt(wasted)} золота впустую)`,
         );
 
+      const alone = hasAlone ? (aloneMap![String(slot)] ?? []) : null;
+      const deathReasons: string[] = [];
+      if (deaths && p.deaths > deaths * 1.2)
+        deathReasons.push(
+          `умер ${times(p.deaths)}: это ${p.deaths} из ${totalDeaths} ${plural(totalDeaths, "смерти", "смертей", "смертей")} команды`,
+        );
+      if (empty.length >= 4 && empty.length > avgEmpty * 1.5)
+        deathReasons.push(`${times(empty.length)} умер первым и впустую: враги никого не потеряли`);
+      if (alone && alone.length >= 4 && alone.length > avgAlone * 1.5)
+        deathReasons.push(`${times(alone.length)} один против двоих и больше, своих рядом не было`);
+      if (deathReasons.length) bad.unshift(...deathReasons);
+
       const score = Math.round(parts.reduce((a, b) => a + b, 0) - penalties.reduce((sum, [, x]) => sum + x, 0));
-      return { slot, p, role, score, parts, penalties, good, bad };
+      return { slot, p, role, score, parts, penalties, good, bad, empty, alone, deathFlag: deathReasons.length > 0 };
     })
     .sort((a, b) => b.score - a.score);
 }

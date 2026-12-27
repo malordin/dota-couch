@@ -1,0 +1,1013 @@
+use std::borrow::Cow;
+use std::collections::VecDeque;
+use std::ffi::c_void;
+use std::mem::{size_of, zeroed};
+use std::path::PathBuf;
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use base64::{engine::general_purpose::STANDARD, Engine};
+use global_hotkey::hotkey::{Code, HotKey};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
+use serde_json::{json, Value};
+use tao::dpi::{PhysicalPosition, PhysicalSize};
+use tao::event::{Event, WindowEvent};
+use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
+use tao::platform::windows::{WindowBuilderExtWindows, WindowExtWindows};
+use tao::window::{Fullscreen, Window, WindowBuilder};
+use tray_icon::menu::{Menu, MenuEvent, MenuItem};
+use tray_icon::{Icon, MouseButton, TrayIconBuilder, TrayIconEvent};
+use windows_sys::Win32::Foundation::*;
+use windows_sys::Win32::Graphics::Dwm::DwmFlush;
+use windows_sys::Win32::Graphics::Gdi::*;
+use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows_sys::Win32::System::Threading::*;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
+use windows_sys::Win32::UI::WindowsAndMessaging::*;
+use wry::http::{header::CONTENT_TYPE, HeaderValue, Response};
+use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
+
+use crate::logfile::{self, note};
+use crate::{Area, Config};
+
+/// One batch of the log on its way to the server at a time; the trouble is written down once, not on every try.
+static UPLOADING: AtomicBool = AtomicBool::new(false);
+static UPLOAD_FAILS: AtomicBool = AtomicBool::new(false);
+
+/// Held while the program runs, so that there is one; let go before the updated one is started.
+static ONLY_ONE: AtomicPtr<c_void> = AtomicPtr::new(null_mut());
+
+/// Runs in every page shown: the errors the player sees only as a red line.
+const REPORT: &str = r#"(() => {
+  let last = "";
+  const say = (text) => {
+    if (text !== last && window.ipc) window.ipc.postMessage("log:" + (last = text).slice(0, 2000));
+  };
+  addEventListener("error", (e) => say("ошибка " + e.message + " " + e.filename + ":" + e.lineno));
+  addEventListener("unhandledrejection", (e) => say("ошибка " + e.reason));
+  const real = window.fetch;
+  window.fetch = (...args) => real(...args).then(
+    (response) => {
+      if (!response.ok) say("код " + response.status + " " + response.url);
+      return response;
+    },
+    (error) => {
+      say("нет связи " + (args[0].url || args[0]) + " " + error);
+      throw error;
+    },
+  );
+})();"#;
+
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(Some(0)).collect()
+}
+
+fn complain(text: &str) {
+    unsafe { MessageBoxW(null_mut(), wide(text).as_ptr(), wide("Dota Coach").as_ptr(), MB_ICONWARNING) };
+}
+
+pub fn run() {
+    std::panic::set_hook(Box::new(|info| note(&format!("ПАНИКА: {info}"))));
+    unsafe {
+        ONLY_ONE.store(CreateMutexW(null(), 1, wide("DotaCoachOverlay").as_ptr()), Ordering::Relaxed);
+        if GetLastError() == ERROR_ALREADY_EXISTS {
+            complain("Программа уже запущена: значок у часов. Если это старая версия, выйди из неё и запусти заново.");
+            return;
+        }
+    }
+    if let Err(error) = start() {
+        note(&format!("не запустилось: {error}"));
+        complain(&format!("Не запустилось (нужен Microsoft Edge WebView2 Runtime): {error}"));
+    }
+}
+
+fn down(key: u16) -> bool {
+    unsafe { GetAsyncKeyState(i32::from(key)) as u16 & 0x8000 != 0 }
+}
+
+/// The area of the Dota window on screen, when it is the one being played.
+fn dota() -> Option<Area> {
+    unsafe {
+        let window = GetForegroundWindow();
+        if window.is_null() {
+            return None; // the lock screen, a UAC prompt
+        }
+        let mut id = 0;
+        GetWindowThreadProcessId(window, &mut id);
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 1024];
+        let mut length = name.len() as u32;
+        let found = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut length);
+        CloseHandle(process);
+        if found == 0 || !String::from_utf16_lossy(&name[..length as usize]).to_lowercase().ends_with("\\dota2.exe") {
+            return None;
+        }
+        let mut corner: POINT = zeroed();
+        let mut area: RECT = zeroed();
+        if GetClientRect(window, &mut area) == 0 || ClientToScreen(window, &mut corner) == 0 || area.right <= 0 {
+            return None;
+        }
+        Some(Area { x: corner.x, y: corner.y, width: area.right, height: area.bottom })
+    }
+}
+
+/// The pixels of the area, four bytes each, blue first, top row first.
+fn capture(area: Area) -> Option<Vec<u8>> {
+    let mut pixels = vec![0u8; area.width as usize * area.height as usize * 4];
+    unsafe {
+        let screen = GetDC(null_mut());
+        let memory = CreateCompatibleDC(screen);
+        let bitmap = CreateCompatibleBitmap(screen, area.width, area.height);
+        let before = SelectObject(memory, bitmap);
+        let copied = BitBlt(memory, 0, 0, area.width, area.height, screen, area.x, area.y, SRCCOPY);
+        SelectObject(memory, before);
+        let mut info: BITMAPINFO = zeroed();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        info.bmiHeader.biWidth = area.width;
+        info.bmiHeader.biHeight = -area.height;
+        info.bmiHeader.biPlanes = 1;
+        info.bmiHeader.biBitCount = 32;
+        let data = pixels.as_mut_ptr().cast::<c_void>();
+        let rows = GetDIBits(memory, bitmap, 0, area.height as u32, data, &mut info, DIB_RGB_COLORS);
+        DeleteObject(bitmap);
+        DeleteDC(memory);
+        ReleaseDC(null_mut(), screen);
+        (copied != 0 && rows == area.height).then_some(pixels)
+    }
+}
+
+fn jpeg(pixels: &[u8], width: i32, height: i32) -> Vec<u8> {
+    let mut picture = Vec::new();
+    let encoder = jpeg_encoder::Encoder::new(&mut picture, 90);
+    let _ = encoder.encode(pixels, width as u16, height as u16, jpeg_encoder::ColorType::Bgra);
+    picture
+}
+
+fn data_url(picture: &[u8]) -> String {
+    format!("data:image/jpeg;base64,{}", STANDARD.encode(picture))
+}
+
+/// Posts a screenshot and returns what the server said. `test` asks to read it and remember nothing.
+fn post(agent: &ureq::Agent, address: &str, token: &str, picture: &[u8], test: bool) -> String {
+    let wait = Duration::from_secs(if test { 120 } else { 20 });
+    let request = agent.post(address).config().timeout_global(Some(wait)).build();
+    let answered = request.header("x-coach", "1").header("x-token", token).send(picture);
+    let mut response = match answered {
+        Ok(response) => response,
+        Err(error) => return format!("нет связи с тренером: {error}"),
+    };
+    let status = response.status().as_u16();
+    let body: Value = response
+        .body_mut()
+        .read_to_string()
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+    match (status, body["error"].as_str(), body["text"].as_str()) {
+        (200, ..) if body["skipped"].is_string() => format!("{SKIPPED}: {}", body["skipped"].as_str().unwrap_or_default()),
+        (200, _, Some("")) => "тренер ничего не прочитал".into(),
+        (200, _, Some(text)) => text.into(),
+        (200, _, None) => "отправлено".into(),
+        (_, Some(error), _) => error.into(),
+        (403, _, _) => "сервер не узнал программу: скачай её заново".into(),
+        _ => format!("ошибка сервера {status}"),
+    }
+}
+
+/// Asks the server for a newer program than the build this one is. None: this is the newest.
+fn newer(agent: &ureq::Agent, address: &str, token: &str, build: &str) -> Result<Option<Vec<u8>>, String> {
+    let request = agent.post(address).config().timeout_global(Some(Duration::from_secs(60))).build();
+    let mut response = request
+        .header("x-coach", "1")
+        .header("x-token", token)
+        .send(build.as_bytes())
+        .map_err(|error| format!("нет связи с сервером: {error}"))?;
+    match response.status().as_u16() {
+        204 => Ok(None),
+        200 => {
+            let program = response.body_mut().read_to_vec().map_err(|error| format!("не скачалось: {error}"))?;
+            // Cut off or something else than the program: the settings at the very end would not read.
+            let whole = program.starts_with(b"MZ")
+                && crate::settings(&program).is_some_and(|inside| {
+                    inside.contains_key("url")
+                        && inside.contains_key("token")
+                        && inside.get("build").is_some_and(|new| new != build)
+                });
+            if whole { Ok(Some(program)) } else { Err("скачалось не то, оставляю как есть".into()) }
+        }
+        status => Err(format!("сервер ответил кодом {status}")),
+    }
+}
+
+/// What a screenshot shows of itself by ear.
+const TAKEN: usize = 0;
+const ALREADY: usize = 1;
+const FAILED: usize = 2;
+
+/// How the result of a shot begins when the server had no use for it just now.
+const SKIPPED: &str = "пропущено";
+
+/// Tells screenshots apart, across restarts too.
+fn stamp() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|t| t.as_millis() as u64).unwrap_or(0)
+}
+
+/// The settings page lives inside the program, the coach page on the server; one view shows either.
+const SETTINGS: &str = "http://coach.localhost/";
+
+/// What other threads and the pages tell the program.
+enum Msg {
+    OpenSettings,
+    Page(String),
+    Sent { id: u64, picture: Vec<u8>, result: String },
+    Tested(String),
+    Update(Result<Option<Vec<u8>>, String>),
+}
+
+struct Shot {
+    id: u64,
+    at: u64,
+    kind: &'static str,
+    picture: Vec<u8>,
+    result: String,
+}
+
+struct App {
+    window: Window,
+    page: WebView,
+    /// The view shows the settings instead of the coach.
+    in_settings: bool,
+    /// Where to give the keyboard back when the coach window hides.
+    game: HWND,
+    config: Config,
+    file: Option<PathBuf>,
+    default_url: String,
+    token: String,
+    /// The file this program runs from, and which build it is.
+    exe: PathBuf,
+    build: String,
+    /// When to look for a newer one, whether a look is under way, and whether the player asked for it.
+    check_at: Instant,
+    checking: bool,
+    asked: bool,
+    /// The look right after the start, when a restart interrupts nothing.
+    first_check: bool,
+    /// The new program has been started: time to leave.
+    replaced: bool,
+    screen: PhysicalSize<u32>,
+    agent: ureq::Agent,
+    proxy: EventLoopProxy<Msg>,
+    keys: GlobalHotKeyManager,
+    toggle: Option<HotKey>,
+    escape_taken: bool,
+    log: VecDeque<Shot>,
+    /// The hero panels sent lately: when, under what number, and what they looked like.
+    taken: Vec<(Instant, u64, Vec<u8>)>,
+    /// The same for the last scoreboard.
+    table: Option<(Instant, u64)>,
+    sounds: [Vec<u8>; 3],
+    table_since: Option<Instant>,
+    table_done: bool,
+    mouse_was_down: bool,
+    /// The panel at the bottom changes to the clicked hero a moment after the click: when to take it, and
+    /// which portrait was clicked, counted from the clock. The server learns whose portrait that is.
+    hero_at: Option<(Instant, i32)>,
+    /// Where Dota was on screen at the last look, for the log.
+    game_area: Option<Area>,
+    looked_at: Instant,
+    uploaded_at: Instant,
+    /// When to take the picture the player asked for in the settings.
+    capture_at: Option<Instant>,
+    frame: Option<(Vec<u8>, i32, i32)>,
+}
+
+impl App {
+    fn url(&self) -> &str {
+        let url = if self.config.url.is_empty() { &self.default_url } else { &self.config.url };
+        url.trim_end_matches('/')
+    }
+
+    /// The screen without the coach window on it: it often lies right over what is being read.
+    fn grab(&self, area: Area) -> Option<Vec<u8>> {
+        let window = self.window.hwnd() as HWND;
+        let in_the_way = self.window.is_visible();
+        if in_the_way {
+            unsafe {
+                SetWindowDisplayAffinity(window, WDA_EXCLUDEFROMCAPTURE);
+                // Two frames of the desktop: the change shows up with the next one drawn.
+                DwmFlush();
+                DwmFlush();
+            }
+        }
+        let pixels = capture(area);
+        if in_the_way {
+            // Back to normal, so the player's own screenshots and streams show the coach.
+            unsafe { SetWindowDisplayAffinity(window, WDA_NONE) };
+        }
+        pixels
+    }
+
+    fn play(&self, sound: usize) {
+        if self.config.sound {
+            unsafe { PlaySoundW(self.sounds[sound].as_ptr().cast(), null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) };
+        }
+    }
+
+    /// Nothing new to send: a different sound, and the coach window says which one it was.
+    fn already(&self, id: u64, slot: Option<i32>) {
+        self.play(ALREADY);
+        let slot = slot.map(|slot| format!("&slot={slot}")).unwrap_or_default();
+        let address = format!("{}/live/shot?same={id}{slot}", self.url());
+        let (agent, token) = (self.agent.clone(), self.token.clone());
+        std::thread::spawn(move || {
+            let request = agent.post(&address).config().timeout_global(Some(Duration::from_secs(10))).build();
+            let _ = request.header("x-coach", "1").header("x-token", &token).send(&[][..]);
+        });
+    }
+
+    /// A picture the server did not take is not one it already has.
+    fn forget(&mut self, id: u64) {
+        self.taken.retain(|(_, sent, _)| *sent != id);
+        self.table = self.table.filter(|(_, sent)| *sent != id);
+    }
+
+    /// The settings take the whole screen while the areas are drawn: a thumbnail is too small for that.
+    fn expand(&self, whole: bool) {
+        self.window.set_fullscreen(whole.then(|| Fullscreen::Borderless(None)));
+        self.tell("full", json!(whole));
+    }
+
+    fn flip(&mut self) {
+        if self.window.is_visible() {
+            self.remember_place();
+            if self.window.fullscreen().is_some() {
+                self.expand(false);
+            }
+            self.window.set_visible(false);
+            unsafe { SetForegroundWindow(self.game) };
+            note("окно спрятано");
+            return;
+        }
+        note("окно показано");
+        self.game = unsafe { GetForegroundWindow() };
+        self.window.set_visible(true);
+        // It may have been minimised before it was hidden, and focus alone does not bring that back.
+        self.window.set_minimized(false);
+        self.window.set_focus();
+        let _ = self.page.focus();
+    }
+
+    fn remember_place(&mut self) {
+        if self.window.fullscreen().is_some() {
+            return;
+        }
+        if let Ok(at) = self.window.outer_position() {
+            let size = self.window.inner_size();
+            // A minimised window reports a position far outside the screen.
+            if at.x > -10_000 && size.width > 100 {
+                self.config.window = Some([at.x, at.y, size.width as i32, size.height as i32]);
+                self.save();
+            }
+        }
+    }
+
+    fn save(&self) {
+        if let (Some(file), Ok(text)) = (&self.file, serde_json::to_string_pretty(&self.config)) {
+            let _ = file.parent().map(std::fs::create_dir_all);
+            let _ = std::fs::write(file, text);
+        }
+    }
+
+    fn take_hotkey(&mut self) {
+        self.drop_hotkey();
+        match self.config.hotkey.parse::<HotKey>() {
+            Ok(key) => match self.keys.register(key) {
+                Ok(()) => self.toggle = Some(key),
+                Err(error) => note(&format!("клавиша {} не взята: {error}", self.config.hotkey)),
+            },
+            Err(error) => note(&format!("клавиша {} непонятна: {error}", self.config.hotkey)),
+        }
+    }
+
+    fn drop_hotkey(&mut self) {
+        if let Some(key) = self.toggle.take() {
+            let _ = self.keys.unregister(key);
+        }
+    }
+
+    /// Calls a function of the settings page.
+    fn tell(&self, function: &str, value: Value) {
+        if self.in_settings {
+            let _ = self.page.evaluate_script(&format!("{function}({value})"));
+        }
+    }
+
+    fn show_state(&self) {
+        let (width, height) = match &self.frame {
+            Some((_, width, height)) => (*width, *height),
+            None => (self.screen.width as i32, self.screen.height as i32),
+        };
+        let zone = |name| self.config.zone(name, width, height);
+        self.tell(
+            "state",
+            json!({
+                "config": self.config,
+                "zones": { "portraits": zone("portraits"), "panel": zone("panel"), "table": zone("table") },
+                "default_url": self.default_url,
+                "hotkey_ok": self.toggle.is_some(),
+                "build": self.build,
+            }),
+        );
+    }
+
+    fn show_log(&self) {
+        let shots: Vec<Value> = self
+            .log
+            .iter()
+            .filter(|s| !s.picture.is_empty())
+            .map(|s| json!({ "at": s.at, "kind": s.kind, "result": s.result, "image": data_url(&s.picture) }))
+            .collect();
+        self.tell("log", json!(shots));
+    }
+
+    fn open_settings(&mut self) {
+        if !self.window.is_visible() {
+            self.flip();
+        }
+        if !self.in_settings {
+            self.in_settings = true;
+            note("открыты настройки");
+            let _ = self.page.load_url(SETTINGS);
+        }
+    }
+
+    fn back(&mut self) {
+        self.expand(false);
+        self.in_settings = false;
+        note("назад к тренеру");
+        self.take_hotkey(); // in case a new key was being chosen
+        let _ = self.page.load_url(&format!("{}/?overlay", self.url()));
+    }
+
+    /// A message from the settings page.
+    fn told(&mut self, message: &str) {
+        let Ok(message) = serde_json::from_str::<Value>(message) else { return };
+        note(&format!("настройки: {message}"));
+        match message["cmd"].as_str() {
+            Some("ready") => {
+                self.show_state();
+                if let Some((pixels, width, height)) = &self.frame {
+                    self.tell("frame", json!(data_url(&jpeg(pixels, *width, *height))));
+                }
+                self.show_log();
+            }
+            // While a new key is being chosen the old one must reach the page, not hide the window.
+            Some("listen") => self.drop_hotkey(),
+            Some("save") => {
+                let Ok(mut config) = serde_json::from_value::<Config>(message["config"].clone()) else { return };
+                config.window = self.config.window;
+                self.config = config;
+                self.save();
+                self.take_hotkey();
+                self.show_state();
+            }
+            Some("expand") if self.frame.is_some() => self.expand(true),
+            Some("shrink") => self.expand(false),
+            Some("capture") => {
+                // Out of the way, and the game back in front.
+                self.expand(false);
+                self.window.set_visible(false);
+                unsafe {
+                    let game = FindWindowW(null(), wide("Dota 2").as_ptr());
+                    if !game.is_null() {
+                        SetForegroundWindow(game);
+                    }
+                }
+                self.capture_at = Some(Instant::now() + Duration::from_secs(5));
+            }
+            Some("back") => self.back(),
+            Some("logs") => self.open_logs(),
+            Some("update") => {
+                self.asked = true;
+                self.look_for_update();
+            }
+            Some("test") => {
+                let name = message["zone"].as_str().unwrap_or("panel");
+                let Some((pixels, width, height)) = &self.frame else { return };
+                let whole = Area { x: 0, y: 0, width: *width, height: *height };
+                let part = whole.cut(self.config.zone(name, *width, *height));
+                let pixels = crate::crop(pixels, *width, part);
+                let kind = if name == "table" { "tab" } else { "hero" };
+                let address = format!("{}/live/shot?kind={kind}&test=1", self.url());
+                let (agent, token, proxy) = (self.agent.clone(), self.token.clone(), self.proxy.clone());
+                std::thread::spawn(move || {
+                    let picture = jpeg(&pixels, part.width, part.height);
+                    let started = Instant::now();
+                    let result = post(&agent, &address, &token, &picture, true);
+                    note(&format!("пробный {kind} {part:?}: {} байт, {} мс, {result}", picture.len(), started.elapsed().as_millis()));
+                    let _ = proxy.send_event(Msg::Tested(result));
+                });
+            }
+            _ => {}
+        }
+    }
+
+    /// Takes the picture now and sends it from another thread. A lost screenshot must not interrupt the game.
+    fn send(&mut self, kind: &'static str, area: Area, slot: Option<i32>) {
+        let Some(pixels) = self.grab(area) else {
+            note(&format!("снимок {kind} не получился: {area:?}"));
+            return self.play(FAILED);
+        };
+        let id = stamp();
+        if kind == "hero" {
+            // The same panel again: a portrait clicked twice, or an enemy out of sight that left the panel as it was.
+            let look = crate::glance(&pixels, area.width, area.height);
+            let keep = Duration::from_secs(u64::from(self.config.hero_minutes) * 60);
+            self.taken.retain(|(at, ..)| at.elapsed() < keep);
+            if let Some(&(_, first, _)) = self.taken.iter().find(|(_, _, seen)| crate::alike(seen, &look)) {
+                note("на панели тот же герой, что уже отправлен: не шлю");
+                return self.already(first, slot);
+            }
+            self.taken.push((Instant::now(), id, look));
+        } else {
+            self.table = Some((Instant::now(), id));
+        }
+        note(&format!("снимок {kind}: {area:?}"));
+        let at = id / 1000;
+        self.log.push_front(Shot { id, at, kind, picture: Vec::new(), result: String::new() });
+        self.log.truncate(6);
+        let clicked = slot.map(|slot| format!("&slot={slot}")).unwrap_or_default();
+        let address = format!("{}/live/shot?kind={kind}&id={id}{clicked}", self.url());
+        let (agent, token, proxy) = (self.agent.clone(), self.token.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let picture = jpeg(&pixels, area.width, area.height);
+            let started = Instant::now();
+            let result = post(&agent, &address, &token, &picture, false);
+            note(&format!("снимок {kind}: {} байт, {} мс, {result}", picture.len(), started.elapsed().as_millis()));
+            let _ = proxy.send_event(Msg::Sent { id, picture, result });
+        });
+    }
+
+    fn take_frame(&mut self) {
+        self.capture_at = None;
+        let taken = dota().and_then(|screen| self.grab(screen).map(|pixels| (pixels, screen.width, screen.height)));
+        note(&match &taken {
+            Some((_, width, height)) => format!("кадр для настроек: {width}x{height}"),
+            None => "кадр для настроек не снят: Dota не на экране".into(),
+        });
+        self.window.set_visible(true);
+        self.window.set_focus();
+        let _ = self.page.focus();
+        match taken {
+            Some((pixels, width, height)) => {
+                let url = data_url(&jpeg(&pixels, width, height));
+                self.frame = Some((pixels, width, height));
+                self.show_state();
+                self.tell("frame", json!(url));
+                if self.in_settings {
+                    self.expand(true);
+                }
+            }
+            None => self.tell("problem", json!("Через 5 секунд Dota не была на экране. Нажми ещё раз и переключись в неё.")),
+        }
+    }
+
+    fn open_logs(&self) {
+        if let Some(folder) = self.file.as_ref().and_then(|file| file.parent()) {
+            let _ = std::process::Command::new("explorer").arg(folder).spawn();
+        }
+    }
+
+    fn look_for_update(&mut self) {
+        self.check_at = Instant::now() + Duration::from_secs(600);
+        if self.checking {
+            return;
+        }
+        self.checking = true;
+        // What the last update left, once the old program has closed.
+        let _ = std::fs::remove_file(crate::old(&self.exe));
+        let address = format!("{}/live/update", self.url());
+        let (agent, token, build, proxy) = (self.agent.clone(), self.token.clone(), self.build.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let _ = proxy.send_event(Msg::Update(newer(&agent, &address, &token, &build)));
+        });
+    }
+
+    fn updated(&mut self, found: Result<Option<Vec<u8>>, String>) {
+        self.checking = false;
+        let asked = std::mem::take(&mut self.asked);
+        let first = std::mem::take(&mut self.first_check);
+        let program = match found {
+            Ok(Some(program)) => program,
+            Ok(None) => {
+                if asked {
+                    note("обновлений нет");
+                    self.tell("update", json!("Стоит последняя версия."));
+                }
+                return;
+            }
+            Err(trouble) => {
+                note(&format!("проверка обновления: {trouble}"));
+                return self.tell("update", json!(trouble));
+            }
+        };
+        // Unasked it restarts only when that interrupts nothing: not over a game and not under the player's hands.
+        let playing = unsafe { !FindWindowW(null(), wide("Dota 2").as_ptr()).is_null() };
+        let in_use = self.window.is_visible() && unsafe { GetForegroundWindow() } == self.window.hwnd() as HWND;
+        if !(asked || first) && (playing || in_use) {
+            return note("есть новая версия: поставлю, когда Dota будет закрыта");
+        }
+        if let Err(error) = crate::replace(&self.exe, &program) {
+            note(&format!("обновление не встало: {error}"));
+            return self.tell("update", json!(format!("Не смог заменить файл {}: {error}", self.exe.display())));
+        }
+        note("обновление встало, перезапускаюсь");
+        self.restart();
+    }
+
+    fn restart(&mut self) {
+        self.remember_place();
+        // The new program needs the keys and the right to be the only one.
+        self.drop_hotkey();
+        if std::mem::take(&mut self.escape_taken) {
+            let _ = self.keys.unregister(HotKey::new(None, Code::Escape));
+        }
+        unsafe { CloseHandle(ONLY_ONE.swap(null_mut(), Ordering::Relaxed)) };
+        let mut command = std::process::Command::new(&self.exe);
+        if !self.window.is_visible() {
+            command.arg("--hidden");
+        }
+        if let Err(error) = command.spawn() {
+            note(&format!("новая версия не запустилась: {error}"));
+            complain("Обновление поставлено, но само не запустилось. Запусти программу заново.");
+        }
+        self.replaced = true;
+    }
+
+    /// Sends what was written to the log since the last time.
+    fn upload(&mut self) {
+        if self.uploaded_at.elapsed() < Duration::from_secs(3) || UPLOADING.load(Ordering::Relaxed) {
+            return;
+        }
+        self.uploaded_at = Instant::now();
+        let Some(lines) = logfile::take() else { return };
+        UPLOADING.store(true, Ordering::Relaxed);
+        let address = format!("{}/live/log", self.url());
+        let (agent, token) = (self.agent.clone(), self.token.clone());
+        std::thread::spawn(move || {
+            let request = agent.post(&address).config().timeout_global(Some(Duration::from_secs(10))).build();
+            let answered = request.header("x-coach", "1").header("x-token", &token).send(lines.as_bytes());
+            let trouble = match answered {
+                Ok(response) if response.status().as_u16() == 200 => None,
+                Ok(response) => Some(format!("код {}", response.status().as_u16())),
+                Err(error) => Some(error.to_string()),
+            };
+            match trouble {
+                None => UPLOAD_FAILS.store(false, Ordering::Relaxed),
+                Some(trouble) => {
+                    logfile::give_back(&lines);
+                    if !UPLOAD_FAILS.swap(true, Ordering::Relaxed) {
+                        note(&format!("лог не уходит на сервер: {trouble}"));
+                    }
+                }
+            }
+            UPLOADING.store(false, Ordering::Relaxed);
+        });
+    }
+
+    /// Watches the keyboard and the mouse and decides when a screenshot is worth sending.
+    fn watch(&mut self) {
+        self.upload();
+        // Minimised there is nothing to click to get it back: the window has no button on the taskbar. So the
+        // minimise button hides it, and the hotkey shows it again.
+        if self.window.is_visible() && self.window.is_minimized() {
+            note("окно свёрнуто: прячу, вернётся по клавише");
+            self.window.set_visible(false);
+        }
+        if Instant::now() >= self.check_at {
+            self.look_for_update();
+        }
+        if self.looked_at.elapsed() >= Duration::from_secs(2) {
+            self.looked_at = Instant::now();
+            let area = dota();
+            if area != self.game_area {
+                self.game_area = area;
+                note(&match area {
+                    Some(area) => format!("Dota на экране: {area:?}"),
+                    None => "Dota больше не активное окно".into(),
+                });
+            }
+        }
+        if self.capture_at.is_some_and(|at| Instant::now() >= at) {
+            self.take_frame();
+        }
+        if let Some((_, slot)) = self.hero_at.take_if(|(at, _)| Instant::now() >= *at) {
+            match dota() {
+                Some(screen) => {
+                    let panel = screen.cut(self.config.zone("panel", screen.width, screen.height));
+                    self.send("hero", panel, Some(slot));
+                }
+                None => note("закуп не снят: Dota уже не на экране"),
+            }
+        }
+
+        let table = self.config.auto_table && down(self.config.table_key) && !down(VK_MENU); // not Alt+Tab
+        let mouse = down(VK_LBUTTON);
+        let clicked = mouse && !self.mouse_was_down && self.config.auto_hero;
+        self.mouse_was_down = mouse;
+        if !table {
+            self.table_since = None;
+            self.table_done = false;
+        }
+        if !table && !clicked {
+            return;
+        }
+        let Some(screen) = dota() else { return };
+
+        if table {
+            let since = *self.table_since.get_or_insert_with(Instant::now);
+            // Held long enough for the table to be drawn.
+            if !self.table_done && since.elapsed() > Duration::from_millis(350) {
+                self.table_done = true;
+                match self.table.filter(|(at, _)| at.elapsed() < Duration::from_secs(90)) {
+                    Some((_, first)) => {
+                        note("таблица: уже отправлял меньше 90 с назад");
+                        self.already(first, None);
+                    }
+                    None => {
+                        let area = screen.cut(self.config.zone("table", screen.width, screen.height));
+                        self.send("tab", area, None);
+                    }
+                }
+            }
+        }
+
+        if clicked {
+            let mut at: POINT = unsafe { zeroed() };
+            unsafe { GetCursorPos(&mut at) };
+            let portraits = screen.cut(self.config.zone("portraits", screen.width, screen.height));
+            if portraits.holds(at.x, at.y) {
+                let hero = crate::column(at.x - screen.x, screen.width, screen.height);
+                if crate::portrait(hero) {
+                    note(&format!("клик {},{} по портрету {hero}", at.x, at.y));
+                    // Dota redraws the panel at once; a longer wait lets the next click overtake this one.
+                    self.hero_at = Some((Instant::now() + Duration::from_millis(300), hero));
+                } else {
+                    note(&format!("клик {},{} по часам", at.x, at.y));
+                }
+            } else {
+                note(&format!("клик {},{} не по портретам {portraits:?}", at.x, at.y));
+            }
+        }
+    }
+}
+
+fn icon() -> Result<Icon, tray_icon::BadIcon> {
+    let mut pixels = Vec::with_capacity(32 * 32 * 4);
+    for y in 0..32i32 {
+        for x in 0..32i32 {
+            let inside = (x - 16).pow(2) + (y - 16).pow(2) <= 15 * 15;
+            pixels.extend_from_slice(&[0x86, 0xa8, 0xff, if inside { 0xff } else { 0 }]);
+        }
+    }
+    Icon::from_rgba(pixels, 32, 32)
+}
+
+fn start() -> Result<(), Box<dyn std::error::Error>> {
+    let exe = std::env::current_exe()?;
+    let Some(mut inside) = crate::settings(&std::fs::read(&exe)?)
+        .filter(|found| found.contains_key("url") && found.contains_key("token"))
+    else {
+        complain("В этом файле нет адреса тренера. Скачай программу заново со страницы тренера, «Настройка».");
+        return Ok(());
+    };
+    let default_url = inside.remove("url").unwrap_or_default();
+    let token = inside.remove("token").unwrap_or_default();
+    let build = inside.remove("build").unwrap_or_default();
+    // Started by an update of a hidden program: stay out of the way.
+    let hidden = std::env::args().any(|argument| argument == "--hidden");
+
+    let data = std::env::var_os("LOCALAPPDATA").map(|folder| PathBuf::from(folder).join("DotaCoach"));
+    if let Some(folder) = &data {
+        logfile::open(folder);
+    }
+    let file = data.as_ref().map(|folder| folder.join("settings.json"));
+    let config: Config = file
+        .as_ref()
+        .and_then(|file| std::fs::read_to_string(file).ok())
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default();
+
+    let events = EventLoopBuilder::<Msg>::with_user_event().build();
+    let monitor = events.primary_monitor().ok_or("нет монитора")?;
+    let (corner, size) = (monitor.position(), monitor.size());
+    let width = (520.0 * monitor.scale_factor()).min(f64::from(size.width) / 3.0) as i32;
+    let default_place = [
+        corner.x + size.width as i32 - width - 16,
+        corner.y + size.height as i32 / 14,
+        width,
+        size.height as i32 * 8 / 10,
+    ];
+    // A remembered place on a monitor that is no longer there would hide the window for good.
+    let [left, top, width, height] = config
+        .window
+        .filter(|&[x, y, w, _]| unsafe { !MonitorFromPoint(POINT { x: x + w / 2, y: y + 10 }, MONITOR_DEFAULTTONULL).is_null() })
+        .unwrap_or(default_place);
+    let window = WindowBuilder::new()
+        .with_title("Dota Coach")
+        .with_inner_size(PhysicalSize::new(width, height))
+        .with_position(PhysicalPosition::new(left, top))
+        .with_always_on_top(true)
+        .with_visible(!hidden)
+        .with_skip_taskbar(true)
+        .build(&events)?;
+
+    let url = if config.url.is_empty() { &default_url } else { &config.url };
+    note(&format!(
+        "запуск: сборка {build}, файл {}, экран {}x{}, масштаб {}, окно {width}x{height} в {left},{top}, тренер {url}, настройки {}",
+        exe.display(),
+        size.width,
+        size.height,
+        monitor.scale_factor(),
+        serde_json::to_string(&config).unwrap_or_default()
+    ));
+    let mut context = WebContext::new(data);
+    let told = events.create_proxy();
+    let page = WebViewBuilder::new_with_web_context(&mut context)
+        // Served under an address of its own: the settings must be told apart from the server's page.
+        .with_custom_protocol("coach".into(), |_, _| {
+            let mut page = Response::new(Cow::Borrowed(include_bytes!("settings.html").as_slice()));
+            page.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
+            page
+        })
+        .with_url(format!("{}/?overlay", url.trim_end_matches('/')))
+        .with_initialization_script(REPORT)
+        .with_on_page_load_handler(|event, url| {
+            let what = match event {
+                PageLoadEvent::Started => "грузится",
+                PageLoadEvent::Finished => "загружена",
+            };
+            note(&format!("страница {what}: {url}"));
+        })
+        .with_ipc_handler(move |request| {
+            if let Some(text) = request.body().strip_prefix("log:") {
+                note(&format!("страница: {text}"));
+            } else if request.uri().host() == Some("coach.localhost") {
+                let _ = told.send_event(Msg::Page(request.into_body()));
+            } else if request.body() == "settings" {
+                // The only thing the server's page may ask for.
+                let _ = told.send_event(Msg::OpenSettings);
+            }
+        })
+        .build(&window)?;
+
+    let menu = Menu::new();
+    let show = MenuItem::new("Показать или скрыть", true, None);
+    let setup = MenuItem::new("Настройки", true, None);
+    let logs = MenuItem::new("Папка с логом", true, None);
+    let quit = MenuItem::new("Выход", true, None);
+    menu.append(&show)?;
+    menu.append(&setup)?;
+    menu.append(&logs)?;
+    menu.append(&quit)?;
+    let tray = TrayIconBuilder::new()
+        .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
+        .with_tooltip("Dota Coach")
+        .with_icon(icon()?)
+        .build()?;
+
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .http_status_as_error(false) // the server says in words what is wrong
+        .tls_config(tls)
+        .build()
+        .into();
+
+    let mut app = App {
+        window,
+        page,
+        in_settings: false,
+        game: null_mut(),
+        config,
+        file,
+        default_url,
+        token,
+        exe,
+        build,
+        check_at: Instant::now(),
+        checking: false,
+        asked: false,
+        first_check: true,
+        replaced: false,
+        screen: size,
+        agent,
+        proxy: events.create_proxy(),
+        keys: GlobalHotKeyManager::new()?,
+        toggle: None,
+        escape_taken: false,
+        log: VecDeque::new(),
+        taken: Vec::new(),
+        table: None,
+        sounds: [
+            crate::tone(&[(1200.0, 70)]),
+            crate::tone(&[(700.0, 50), (700.0, 50)]),
+            crate::tone(&[(400.0, 120), (300.0, 160)]),
+        ],
+        table_since: None,
+        table_done: false,
+        mouse_was_down: false,
+        hero_at: None,
+        game_area: None,
+        looked_at: Instant::now(),
+        uploaded_at: Instant::now(),
+        capture_at: None,
+        frame: None,
+    };
+    let escape = HotKey::new(None, Code::Escape);
+    app.take_hotkey();
+    if app.toggle.is_none() {
+        complain("Клавиша окна занята другой программой. Выбери другую в настройках.");
+        let _ = app.proxy.send_event(Msg::OpenSettings);
+    }
+
+    events.run(move |event, _, flow| {
+        *flow = ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(30));
+        // Both live as long as the loop.
+        let _ = (&tray, &context);
+
+        match event {
+            // The cross only hides; the tray menu quits.
+            Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                app.take_hotkey(); // in case it was closed while choosing a key
+                app.flip();
+            }
+            Event::UserEvent(Msg::OpenSettings) => app.open_settings(),
+            Event::UserEvent(Msg::Page(message)) => app.told(&message),
+            Event::UserEvent(Msg::Tested(text)) => app.tell("tested", json!(text)),
+            Event::UserEvent(Msg::Update(found)) => app.updated(found),
+            Event::UserEvent(Msg::Sent { id, picture, result }) => {
+                // The sound follows the answer: it says the coach has the picture.
+                if result == "отправлено" {
+                    app.play(TAKEN);
+                } else if result.starts_with(SKIPPED) {
+                    app.forget(id);
+                } else {
+                    app.play(FAILED);
+                }
+                if let Some(shot) = app.log.iter_mut().find(|shot| shot.id == id) {
+                    shot.picture = picture;
+                    shot.result = result;
+                }
+                app.show_log();
+            }
+            _ => {}
+        }
+        while let Ok(key) = GlobalHotKeyEvent::receiver().try_recv() {
+            if key.state == HotKeyState::Pressed {
+                app.flip();
+            }
+        }
+        while let Ok(chosen) = MenuEvent::receiver().try_recv() {
+            if chosen.id == *show.id() {
+                app.flip();
+            } else if chosen.id == *setup.id() {
+                app.open_settings();
+            } else if chosen.id == *logs.id() {
+                app.open_logs();
+            } else if chosen.id == *quit.id() {
+                app.remember_place();
+                note("выход");
+                *flow = ControlFlow::Exit;
+            }
+        }
+        while let Ok(clicked) = TrayIconEvent::receiver().try_recv() {
+            if let TrayIconEvent::DoubleClick { button: MouseButton::Left, .. } = clicked {
+                app.flip();
+            }
+        }
+
+        // Esc is taken from the whole system, so only while the coach window is the one in use: the game needs it.
+        // In the settings Esc belongs to the page: it goes back or cancels the choice of a key.
+        let ours = !app.in_settings
+            && app.window.is_visible()
+            && unsafe { GetForegroundWindow() } == app.window.hwnd() as HWND;
+        if ours != app.escape_taken {
+            let _ = if ours { app.keys.register(escape) } else { app.keys.unregister(escape) };
+            app.escape_taken = ours;
+        }
+
+        app.watch();
+        if app.replaced {
+            let _ = tray.set_visible(false); // or its icon would stay by the clock until pointed at
+            *flow = ControlFlow::Exit;
+        }
+    });
+}

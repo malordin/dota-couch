@@ -212,6 +212,12 @@ async def main():
             assert (await c.post("/")).status_code == 401
             assert (await c.get("/mcp")).status_code == 404
             assert (await c.get("/mcp/tools")).status_code == 404
+            # A sign-in started from the window over the game comes back to it, and only to own pages.
+            r = await c.get("/?overlay")
+            assert 'href="/auth/login?next=%2F%3Foverlay"' in r.text
+            r = await c.get("/?x=//evil.example")
+            assert 'href="/auth/login"' in r.text
+
             assert not calls, "no backend called without session"
 
             # 3. Bad and replayed OpenID answers are refused.
@@ -345,6 +351,10 @@ async def main():
             assert r.status_code == 200 and r.json() == {"who": "u2"}
             r = await c.post("/live/shot", headers={"Content-Type": "image/png", "x-coach": "1", "x-token": "wrong"}, content=b"img")
             assert r.status_code == 403
+            r = await c.post("/live/log", headers={"x-coach": "1", "x-token": "tok-u2"}, content=b"line")
+            assert r.status_code == 200 and r.json()["path"] == "/live/log", "the program's log needs no session"
+            r = await c.post("/live/update", headers={"x-coach": "1", "x-token": "tok-u2"}, content=b"build")
+            assert r.status_code == 200 and r.json()["path"] == "/live/update", "neither does its update"
 
     # 8. server.py ALLOWED_NET list and DENY_IP check.
     orig_allowed, orig_denied = server.allowed, server.denied
@@ -370,6 +380,156 @@ async def main():
         os.environ["PUBLIC_URL"] = PUBLIC
         assert (await dc.get("/personal/status")).json()["verified"] is True
         os.environ.pop("PUBLIC_URL", None)
+
+    # 10. Activity tracking in gate.py and /personal/activity in coach.py.
+    def act_backend(request):
+        which = request.url.host
+        p = request.url.path
+        if p == "/personal/status":
+            return httpx.Response(200, json={"name": "OwnerNick" if which == "u1" else "FriendNick"})
+        if p == "/api/report":
+            return httpx.Response(
+                200,
+                json={"id": 910000001, "player": 0, "won": False, "players": [{"hero": "Slark"}]},
+            )
+        if p == "/api/window":
+            return httpx.Response(200, json={"frames": []})
+        if p == "/personal/analyze":
+            return httpx.Response(200, json={"ai": {"state": "queued"}})
+        if p in ("/personal/chat", "/live/chat"):
+            return httpx.Response(
+                200,
+                headers={"content-type": "application/x-ndjson"},
+                stream=ChunkStream([b'{"delta":"ok"}\n']),
+            )
+        if p == "/gsi":
+            tok = json.loads(request.content).get("auth", {}).get("token")
+            return httpx.Response(200, text="ok") if (which == "u2" and tok == "tok-u2") else httpx.Response(403)
+        if p == "/live/shot":
+            tok = request.headers.get("x-token")
+            return httpx.Response(200, json={}) if (which == "u2" and tok == "tok-u2") else httpx.Response(403)
+        return httpx.Response(200, json={})
+
+    with tempfile.TemporaryDirectory() as tmp:
+        act_dir = str(Path(tmp) / "act")
+        users_env = f"{USER1}=http://u1:8765 {USER2}=http://u2:8765"
+        act_app = gate.make_app(
+            public_url=PUBLIC,
+            proxy_ip=PROXY_IP,
+            allowed_net="192.168.0.0/24",
+            users=users_env,
+            backend_host=BACKEND_HOST,
+            data_dir=tmp,
+            activity_dir=act_dir,
+            backend_transport=httpx.MockTransport(act_backend),
+            steam_transport=httpx.MockTransport(steam_handler),
+        )
+        secret = (Path(tmp) / "session-secret").read_text().strip().encode()
+        ck1 = gate.sign_session(USER1, secret, int(time.time()) + 3600)
+        ck2 = gate.sign_session(USER2, secret, int(time.time()) + 3600)
+
+        async with make_client(act_app, PROXY_IP) as c:
+            # Owner activity (must be filtered out by coach /personal/activity).
+            assert (await c.get("/personal/status", cookies={"__Host-session": ck1})).status_code == 200
+            assert (await c.get("/api/report?key=910000001-0", cookies={"__Host-session": ck1})).status_code == 200
+
+            # Friend activity across all tracked kinds + dedupe + reset ignored + streaming preserved.
+            assert (await c.get("/personal/status", cookies={"__Host-session": ck2})).status_code == 200
+            assert (await c.get("/api/report?key=910000001-0", cookies={"__Host-session": ck2})).status_code == 200
+            assert (await c.get("/api/report?key=910000001-0", cookies={"__Host-session": ck2})).status_code == 200
+            assert (await c.get("/api/window?key=910000001-0&at=100", cookies={"__Host-session": ck2})).status_code == 200
+            assert (await c.get("/api/window?key=910000001-0&at=120", cookies={"__Host-session": ck2})).status_code == 200
+            assert (
+                await c.post("/personal/analyze?key=910000001-0", cookies={"__Host-session": ck2}, headers={"Origin": PUBLIC, "X-Coach": "1"})
+            ).status_code == 200
+            rc = await c.post(
+                "/personal/chat?key=910000001-0",
+                cookies={"__Host-session": ck2},
+                headers={"Origin": PUBLIC, "X-Coach": "1"},
+                content=json.dumps({"message": "secret chat text"}).encode(),
+            )
+            assert rc.status_code == 200 and rc.text == '{"delta":"ok"}\n'
+            assert (
+                await c.post(
+                    "/personal/chat?key=910000001-0",
+                    cookies={"__Host-session": ck2},
+                    headers={"Origin": PUBLIC, "X-Coach": "1"},
+                    content=json.dumps({"reset": True}).encode(),
+                )
+            ).status_code == 200
+            rl = await c.post(
+                "/live/chat",
+                cookies={"__Host-session": ck2},
+                headers={"Origin": PUBLIC, "X-Coach": "1"},
+                content=json.dumps({"message": "secret live text"}).encode(),
+            )
+            assert rl.status_code == 200 and rl.text == '{"delta":"ok"}\n'
+            assert (
+                await c.post("/gsi", headers={"Content-Type": "application/json"}, content=json.dumps({"auth": {"token": "tok-u2"}}).encode())
+            ).status_code == 200
+            assert (
+                await c.post("/live/shot", headers={"Content-Type": "image/png", "x-coach": "1", "x-token": "tok-u2"}, content=b"img")
+            ).status_code == 200
+
+        raw_act = (Path(act_dir) / "activity.json").read_text()
+        assert "secret chat text" not in raw_act and "secret live text" not in raw_act
+        assert "tok-u2" not in raw_act and PROXY_IP not in raw_act
+
+        # Check coach /personal/activity filters out owner and returns friend newest first.
+        act_coach = Starlette(routes=[])
+        act_coach.router.routes.insert(0, Route("/personal/{op}", coach.dashboard, methods=["GET", "POST"]))
+        act_coach.router.routes.insert(0, Route("/personal/activity", coach.activity_route))
+        orig_acc, orig_act_dir = coach.ACCOUNT, os.environ.get("ACTIVITY_DIR")
+        try:
+            coach.ACCOUNT = USER1
+            os.environ["ACTIVITY_DIR"] = act_dir
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=act_coach), base_url="http://test") as ac:
+                r = await ac.get("/personal/activity")
+                assert r.status_code == 200, (r.status_code, r.text)
+                accs = r.json()["accounts"]
+                assert len(accs) == 1 and accs[0]["account"] == USER2, accs
+                assert accs[0]["name"] == "FriendNick"
+                kinds = [e["kind"] for e in accs[0]["events"]]
+                # Stored newest first; match, replay, game each deduped once, reset ignored.
+                assert kinds == ["game", "live", "chat", "review", "replay", "match", "visit"], kinds
+                match_ev = next(e for e in accs[0]["events"] if e["kind"] == "match")
+                assert match_ev["match"] == 910000001 and match_ev["hero"] == "Slark" and match_ev["won"] is False
+
+                os.environ.pop("ACTIVITY_DIR", None)
+                assert (await ac.get("/personal/activity")).status_code == 404
+        finally:
+            coach.ACCOUNT = orig_acc
+            if orig_act_dir is None:
+                os.environ.pop("ACTIVITY_DIR", None)
+            else:
+                os.environ["ACTIVITY_DIR"] = orig_act_dir
+
+        # Recording failure (unwritable path: regular file used as directory) must not break proxying.
+        blocker = Path(tmp) / "not-a-dir"
+        blocker.write_text("x")
+        broken_app = gate.make_app(
+            public_url=PUBLIC,
+            proxy_ip=PROXY_IP,
+            allowed_net="192.168.0.0/24",
+            users=users_env,
+            backend_host=BACKEND_HOST,
+            data_dir=tmp,
+            activity_dir=str(blocker),
+            backend_transport=httpx.MockTransport(act_backend),
+            steam_transport=httpx.MockTransport(steam_handler),
+        )
+        async with make_client(broken_app, PROXY_IP) as c:
+            assert (await c.get("/api/report?key=910000001-0", cookies={"__Host-session": ck2})).status_code == 200
+            r_stream = await c.post(
+                "/personal/chat?key=910000001-0",
+                cookies={"__Host-session": ck2},
+                headers={"Origin": PUBLIC, "X-Coach": "1"},
+                content=json.dumps({"message": "hi"}).encode(),
+            )
+            assert r_stream.status_code == 200 and r_stream.text == '{"delta":"ok"}\n'
+            assert (
+                await c.post("/gsi", headers={"Content-Type": "application/json"}, content=json.dumps({"auth": {"token": "tok-u2"}}).encode())
+            ).status_code == 200
 
 
 asyncio.run(main())

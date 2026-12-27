@@ -43,10 +43,29 @@ export function TimeButton({ t, open, children }: { t: number; open: (t: number)
   );
 }
 
+const SCORE_BEFORE =
+  /(?:^|[\s(«"])(?:выиграли|проиграли|сч[ёе]т(?:ом)?|размен(?:ом)?|вели|уступали)\s+(?:драку\s+|файт\s+|матч\s+|игру\s+|со\s+сч[ёе]том\s+)?$/i;
+const TIME_BEFORE = /(?:^|[\s(«"])(?:в|на|к|с|до|от|по|после|около|между)\s*$/i;
+const RANGE_AFTER = /^\s*[-\u2013\u2014]\s*\d{1,3}:[0-5]\d\b/;
+
 /** Turns every M:SS inside a text into a button that opens the replay there. */
-export function Timed({ text, open }: { text: string; open: (t: number) => void }) {
-  return text.split(/(\b\d{1,3}:[0-5]\d\b)/g).map((part, i) => {
+export function Timed({
+  text,
+  open,
+  score,
+}: {
+  text: string;
+  open: (t: number) => void;
+  score?: readonly [number, number];
+}) {
+  const skip = score ? new Set([`${score[0]}:${score[1]}`, `${score[1]}:${score[0]}`]) : null;
+  const parts = text.split(/(\b\d{1,3}:[0-5]\d\b)/g);
+  return parts.map((part, i) => {
     if (!(i % 2)) return part;
+    const prev = parts[i - 1] ?? "";
+    const next = parts[i + 1] ?? "";
+    if (SCORE_BEFORE.test(prev)) return part;
+    if (skip?.has(part) && !TIME_BEFORE.test(prev) && !RANGE_AFTER.test(next)) return part;
     const [m, s] = part.split(":").map(Number);
     return (
       <TimeButton key={i} t={m * 60 + s} open={open}>

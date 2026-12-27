@@ -27,6 +27,8 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
   /** What was said while the match was running. */
   const [played, setPlayed] = useState<ChatMessage[]>([]);
   const [ready, setReady] = useState<boolean | null>(null);
+  const [provider, setProvider] = useState<"astra" | "gemini">("astra");
+  const [loginCmd, setLoginCmd] = useState("");
   const [text, setText] = useState("");
   const [busy, setBusy] = useState(false);
   const [note, setNote] = useState("");
@@ -37,16 +39,28 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
   const handledReview = useRef(0);
   current.current = k;
 
+  // Cleared only for another match: the reread below must not blank the conversation.
   useEffect(() => {
-    let stale = false;
     setMessages([]);
     setPlayed([]);
     setReady(null);
     setError("");
-    request<{ ready: boolean; busy: boolean; messages: ChatMessage[]; played: ChatMessage[] }>("/personal/chat?key=" + k)
+  }, [k]);
+  useEffect(() => {
+    let stale = false;
+    request<{
+      ready: boolean;
+      provider?: "astra" | "gemini";
+      login_command?: string;
+      busy: boolean;
+      messages: ChatMessage[];
+      played: ChatMessage[];
+    }>("/personal/chat?key=" + k)
       .then((r) => {
         if (stale) return;
         setReady(r.ready);
+        setProvider(r.provider === "gemini" ? "gemini" : "astra");
+        setLoginCmd(r.login_command || "");
         setMessages(r.messages);
         setPlayed(r.played);
         // An answer is still being written (the panel was closed meanwhile): check again soon.
@@ -59,6 +73,13 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
       stale = true;
     };
   }, [k, tick]);
+
+  useEffect(() => {
+    // Esc closes the panel, unless a dialog on top of it takes the key.
+    const esc = (e: KeyboardEvent) => e.key === "Escape" && !document.querySelector("dialog[open]") && close();
+    addEventListener("keydown", esc);
+    return () => removeEventListener("keydown", esc);
+  }, []);
 
   useEffect(() => {
     end.current?.scrollIntoView({ block: "end" });
@@ -94,6 +115,8 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
     } catch (e) {
       if (current.current === key) setError((e as Error).message);
     }
+    // Another match is open by now: its own state was read when it opened.
+    if (current.current !== key) return;
     setBusy(false);
     setNote("");
   };
@@ -111,7 +134,7 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
       animate={{ x: 0 }}
       exit={{ x: "105%" }}
       transition={{ type: "spring", stiffness: 320, damping: 34 }}
-      className="fixed top-0 right-0 bottom-0 z-40 flex w-full flex-col border-l border-line bg-side shadow-(--shadow) sm:w-[430px]"
+      className="fixed top-0 right-0 bottom-0 z-40 flex w-full flex-col border-l border-line bg-side shadow-(--shadow) sm:w-[430px] xl:w-[380px] 2xl:w-[430px]"
     >
       <div className="flex items-center gap-3 border-b border-line p-4">
         <span className="grid h-10 w-10 place-items-center rounded-full bg-[linear-gradient(135deg,#4d74f0,#9a5cf0)] text-white">
@@ -120,11 +143,11 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
         <div className="min-w-0 flex-1">
           <b className="block">Тренер</b>
           <span className="block truncate text-[12px] text-dim">
-            {hero} · ChatGPT через pi
+            {hero} · {provider === "gemini" ? "Gemini 4 neon" : "Астра 6.3"}
           </span>
         </div>
         {messages.length > 0 && !busy && (
-          <button className="time text-[13px]" onClick={reset}>
+          <button className="time text-[13px]" onClick={() => confirm("Стереть переписку про эту катку?") && reset()}>
             Очистить
           </button>
         )}
@@ -142,13 +165,26 @@ export default function Coach({ k, hero, time, open, close, autoReview = 0, onAu
         {ready === false && !error && (
           <div className="card p-4 text-[14px]">
             <b className="mb-1 block text-[15px]">Подключи тренера</b>
-            <p className="mb-2 text-dim">
-              Один раз войди в ChatGPT из pi на сервере. Выполни в каталоге с <code>compose.yaml</code>:
-            </p>
-            <code className="block rounded-lg bg-bg p-2.5 break-all select-all">docker compose exec coach pi</code>
-            <p className="mt-2 text-dim">
-              Внутри набери <code>/login openai-codex</code>, потом <code>/quit</code>.
-            </p>
+            {provider === "gemini" ? (
+              <>
+                <p className="mb-2 text-dim">
+                  Один раз войди в Gemini на сервере. Выполни в каталоге с <code>compose.yaml</code>:
+                </p>
+                <code className="block rounded-lg bg-bg p-2.5 break-all select-all">
+                  {loginCmd || "docker compose exec -e HOME=/agy coach agy login --no-browser"}
+                </code>
+              </>
+            ) : (
+              <>
+                <p className="mb-2 text-dim">
+                  Один раз войди в ChatGPT из pi на сервере. Выполни в каталоге с <code>compose.yaml</code>:
+                </p>
+                <code className="block rounded-lg bg-bg p-2.5 break-all select-all">docker compose exec coach pi</code>
+                <p className="mt-2 text-dim">
+                  Внутри набери <code>/login openai-codex</code>, потом <code>/quit</code>.
+                </p>
+              </>
+            )}
             <button className="btn mt-3" onClick={() => setTick((n) => n + 1)}>
               Проверить снова
             </button>

@@ -1,5 +1,5 @@
 from pathlib import Path
-import bz2, json, math, os, re, shutil, subprocess, threading, time
+import bz2, json, logging, math, os, re, shutil, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 import httpx, zstandard
 from starlette.responses import JSONResponse, FileResponse
@@ -70,7 +70,8 @@ def download(mid, url):
 
 def store(path, x):
     # The whole name, so that x.report and x.ai written at once don't share a temporary file.
-    tmp = path.with_name(path.name + ".tmp")
+    # A random part: the two instances share /codex and write mcp.json at the same moment on start.
+    tmp = path.with_name(f"{path.name}.{os.urandom(4).hex()}.tmp")
     tmp.write_text(json.dumps(x, ensure_ascii=False))
     tmp.replace(path)
 
@@ -261,7 +262,8 @@ def judge(report, candidates, builds_of):
         "и подобные) и обычные пабные сборки героя. Ответь только JSON вида "
         '[{"n": 0, "why": "причина по-русски, до 8 слов"}], если отмечать нечего, то [].\n\n' + rows
     )
-    found = json.loads(answer[answer.index("[") : answer.rindex("]") + 1])
+    # The first list in the answer: brackets in words after it must not break the parsing.
+    found = json.JSONDecoder().raw_decode(answer, answer.index("["))[0]
     return {x["n"]: str(x["why"])[:80] for x in found if 0 <= x["n"] < len(candidates)}
 
 
@@ -326,7 +328,7 @@ def maintain(load):
                     due.pop(path.stem, None)
                     continue
             except Exception as e:
-                print("Refresh failed", path.stem, type(e).__name__)
+                logging.getLogger("coach").warning("Refresh failed %s", path.stem, exc_info=True)
             # Some matches are never parsed: back off up to six hours.
             due[path.stem] = (tries + 1, time.time() + min(21600, 300 * 2**tries))
             time.sleep(2)
@@ -427,7 +429,7 @@ def build_scene(mid):
         tmp.replace(path)
         (DATA / f"{mid}.scene").unlink(missing_ok=True)  # the version without damage
     except Exception as e:
-        print("Scene failed", mid, type(e).__name__)
+        logging.getLogger("coach").warning("Scene failed %s", mid, exc_info=True)
     finally:
         tmp.unlink(missing_ok=True)
 
@@ -572,7 +574,6 @@ def frame(a, idx):
         hp=hp,
         mana=mana,
         flags=flags,
-        raw=str(state),
         buttons=buttons,
         units=units,
         seen_by_enemy=h[4 if h[3] == 3 else 5],
@@ -735,7 +736,8 @@ def compact(w, idx):
             and (
                 not e[1].startswith("MODIFIER")
                 or re.search(
-                    "black_hole|stun|silence|seal|call|hex|root|leash|cyclone|malefice|sleep|duel|taunt|fear|mute",
+                    "black_hole|stun|silence|seal|call|hex|root|leash|cyclone|malefice|sleep|duel|taunt|fear|mute"
+                "|skewer|knockback|horn_toss|_pull|meat_hook|flaming_lasso|vacuum|forcestaff|hurricane_pike|tiny_toss",
                     e[4],
                 )
             )
@@ -774,12 +776,19 @@ def install(server, load):
 def api(path, params):
     if path == "library":
         out = []
-        for file in sorted(
-            DATA.glob("*.report"), key=lambda f: f.stat().st_mtime, reverse=True
-        ):
+        def age(f):
+            try:
+                return f.stat().st_mtime
+            except OSError:
+                return 0
+
+        for file in sorted(DATA.glob("*.report"), key=age, reverse=True):
             if not listed(file.stem):
                 continue
-            d = json.loads(file.read_text())
+            try:
+                d = json.loads(file.read_text())
+            except (OSError, ValueError):  # deleted while the list was being built
+                continue
             me = d["players"][d["player"]]
             added = file.with_suffix(".added")
             out.append(
@@ -805,6 +814,9 @@ def api(path, params):
     if path == "report":
         return json.loads((DATA / (key + ".report")).read_text())
     if path == "window":
+        # The report is there minutes before the replay is downloaded and read: the page waits.
+        if re.fullmatch(r"\d{1,12}-[0-9]", key) and not (DATA / (key + ".txt")).exists():
+            return dict(pending=True)
         return window(key, float(params["start"]), float(params["end"]))
     raise ValueError("Unknown request")
 

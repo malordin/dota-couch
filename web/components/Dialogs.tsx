@@ -1,18 +1,92 @@
 "use client";
-import { useEffect, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Status } from "@/lib/api";
+import { plural } from "@/lib/format";
 import { Icon } from "./ui";
+
+type LimitWindow = { used: number; minutes: number; resetsAt: number };
+type LimitsData = {
+  plan: string;
+  windows: LimitWindow[];
+  resets: { count: number; expiresAt: number | null };
+  at?: number;
+};
+type ModelState = {
+  provider: "astra" | "gemini";
+  signed_in: boolean;
+  login_command: string;
+};
+type GeminiWindow = { remaining: number; used: number; minutes: number; resetsAt: number | null };
+type GeminiLimits = { windows: GeminiWindow[]; at?: number };
+type ActivityEvent = {
+  t: number;
+  kind: string;
+  match?: number | null;
+  hero?: string | null;
+  won?: boolean | null;
+};
+type ActivityAccount = {
+  account: number | string;
+  name: string | null;
+  first_seen: number | null;
+  last_seen: number | null;
+  events: ActivityEvent[];
+};
+
+const MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
+
+function localWhen(ts: number) {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  const today =
+    d.getFullYear() === now.getFullYear() &&
+    d.getMonth() === now.getMonth() &&
+    d.getDate() === now.getDate();
+  return today ? `в ${hh}:${mm}` : `${d.getDate()} ${MONTHS[d.getMonth()]} в ${hh}:${mm}`;
+}
+
+function windowLabel(minutes: number) {
+  if (minutes === 300) return "На 5 часов";
+  if (minutes === 10080) return "На неделю";
+  if (minutes >= 1440 && minutes % 1440 === 0) return `На ${minutes / 1440} дн.`;
+  if (minutes >= 60 && minutes % 60 === 0) return `На ${minutes / 60} ч`;
+  return `На ${minutes} мин`;
+}
+
+function seenText(ts: number | null) {
+  if (!ts) return "даты нет";
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 60) return "был только что";
+  if (diff < 3600) return `был ${Math.floor(diff / 60)} мин назад`;
+  if (diff < 86400) return `был ${Math.floor(diff / 3600)} ч назад`;
+  return `был ${localWhen(ts)}`;
+}
+
+function eventText(ev: ActivityEvent) {
+  if (ev.kind === "match") {
+    const res = ev.won === true ? ", победа" : ev.won === false ? ", поражение" : "";
+    return ev.hero ? `открыл катку: ${ev.hero}${res}` : "открыл катку";
+  }
+  if (ev.kind === "replay") return "смотрел повтор";
+  if (ev.kind === "review") return "запустил разбор";
+  if (ev.kind === "chat") return "спросил тренера";
+  if (ev.kind === "live") return "спросил тренера в игре";
+  if (ev.kind === "game") return "играл с подсказками";
+  return "заходил на сайт";
+}
 
 function Dialog({ title, close, children }: { title: string; close: () => void; children: React.ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
     ref.current?.showModal();
-    // Focus the window itself, so the close button doesn't open with a focus ring.
-    ref.current?.focus();
+    // The field to type in, or the window itself, so the close button doesn't open with a focus ring.
+    (ref.current?.querySelector<HTMLElement>("[data-autofocus]") ?? ref.current)?.focus();
   }, []);
   return (
     <dialog ref={ref} tabIndex={-1} onClose={close} onClick={(e) => e.target === ref.current && ref.current.close()}>
-      <div className="mb-3 flex items-center justify-between gap-3">
+      <div className="dialog-head flex items-center justify-between gap-3">
         <h2 className="text-xl font-bold">{title}</h2>
         <button
           className="close grid h-10 w-10 place-items-center rounded-xl text-dim transition-colors hover:bg-raised hover:text-ink"
@@ -36,12 +110,13 @@ export function Import({ close, add }: { close: () => void; add: (id: string, pl
           e.preventDefault();
           const data = new FormData(e.currentTarget);
           close();
-          add(String(data.get("mid")), String(data.get("player")).trim());
+          // A pasted OpenDota or Dotabuff link works too: the id is its long number.
+          add(String(data.get("mid")).match(/\d{6,12}|\d+/)![0], String(data.get("player")).trim());
         }}
       >
         <label className="grid gap-1.5">
-          ID матча
-          <input name="mid" className="field" inputMode="numeric" pattern="[0-9]{1,12}" required autoComplete="off" />
+          ID матча или ссылка на него
+          <input name="mid" className="field" data-autofocus pattern=".*[0-9].*" required autoComplete="off" />
         </label>
         <details>
           <summary>Игра другого игрока</summary>
@@ -71,13 +146,92 @@ export function Profile({
   status,
   close,
   call,
+  onModel,
 }: {
   status: Status | null;
   close: () => void;
   call: (op: "sync" | "login" | "logout") => void;
+  onModel?: () => void;
 }) {
   const d = status?.device;
   const viaGate = typeof document !== "undefined" && /(?:^|;\s*)gate=1(?:;|$)/.test(document.cookie);
+  const [limits, setLimits] = useState<LimitsData | "error" | null>(null);
+  const [model, setModel] = useState<ModelState | null>(null);
+  const [geminiLimits, setGeminiLimits] = useState<GeminiLimits | "error" | null>(null);
+  const [switching, setSwitching] = useState(false);
+  const [modelError, setModelError] = useState("");
+  const [activity, setActivity] = useState<ActivityAccount[] | null>(null);
+
+  useEffect(() => {
+    const ac = new AbortController();
+    fetch("/personal/limits", { signal: ac.signal })
+      .then(async (r): Promise<LimitsData | "error" | null> => {
+        if (r.status === 404) return null;
+        if (!r.ok) return "error";
+        return (await r.json()) as LimitsData;
+      })
+      .then((data) => {
+        if (!ac.signal.aborted) setLimits(data);
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setLimits("error");
+      });
+
+    fetch("/personal/model", { signal: ac.signal })
+      .then((r) => (r.ok ? (r.json() as Promise<ModelState>) : null))
+      .then((data) => {
+        if (ac.signal.aborted || !data) return;
+        setModel(data);
+        if (data.signed_in) {
+          fetch("/personal/model/limits", { signal: ac.signal })
+            .then(async (r): Promise<GeminiLimits | "error"> => {
+              if (!r.ok) return "error";
+              return (await r.json()) as GeminiLimits;
+            })
+            .then((gl) => {
+              if (!ac.signal.aborted) setGeminiLimits(gl);
+            })
+            .catch(() => {
+              if (!ac.signal.aborted) setGeminiLimits("error");
+            });
+        }
+      })
+      .catch(() => {});
+
+    fetch("/personal/activity", { signal: ac.signal })
+      .then((r) => (r.ok ? (r.json() as Promise<{ accounts: ActivityAccount[] }>) : null))
+      .then((data) => {
+        if (!ac.signal.aborted && data && Array.isArray(data.accounts)) setActivity(data.accounts);
+      })
+      .catch(() => {});
+
+    return () => ac.abort();
+  }, []);
+
+  const pickModel = async (provider: "astra" | "gemini") => {
+    if (!model || switching || model.provider === provider) return;
+    if (provider === "gemini" && !model.signed_in) return;
+    setSwitching(true);
+    setModelError("");
+    try {
+      const r = await fetch("/personal/model", {
+        method: "POST",
+        headers: { "X-Coach": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ provider }),
+      });
+      const data = await r.json().catch(() => ({}));
+      if (!r.ok) {
+        setModelError(data.error || "Не удалось сменить модель");
+      } else {
+        setModel(data as ModelState);
+        onModel?.();
+      }
+    } catch {
+      setModelError("Сервер недоступен");
+    }
+    setSwitching(false);
+  };
+
   return (
     <Dialog title={status?.name ?? "Профиль"} close={close}>
       <p className="text-[14px] text-dim">Dota ID {status?.account}</p>
@@ -111,7 +265,7 @@ export function Profile({
           {d?.state === "ready" ? (
             <>
               <p className="mb-3 text-good">Codex подключён. Разбор запускается только по кнопке.</p>
-              <button className="btn" onClick={() => call("logout")}>
+              <button className="btn" onClick={() => confirm("Выйти из ChatGPT на сервере?") && call("logout")}>
                 Выйти из ChatGPT
               </button>
             </>
@@ -141,6 +295,170 @@ export function Profile({
               </button>
             </>
           )}
+        </section>
+      )}
+
+      {model && (
+        <section className="mt-4 border-t border-line pt-4">
+          <h3 className="mb-2 font-semibold">Модель тренера</h3>
+          <div className="grid grid-cols-2 gap-2">
+            <button
+              type="button"
+              className={"btn " + (model.provider === "astra" ? "btn-primary" : "")}
+              disabled={switching}
+              onClick={() => pickModel("astra")}
+            >
+              Астра 6.3
+            </button>
+            <button
+              type="button"
+              className={"btn " + (model.provider === "gemini" ? "btn-primary" : "")}
+              disabled={switching || !model.signed_in}
+              onClick={() => pickModel("gemini")}
+            >
+              Gemini 4 neon
+            </button>
+          </div>
+          {!model.signed_in ? (
+            <div className="mt-3 text-[13px] text-dim">
+              <p>Чтобы включить Gemini, один раз войди на сервере:</p>
+              <code className="mt-1.5 block rounded-lg bg-bg p-2.5 text-[12px] text-ink break-all select-all">
+                {model.login_command}
+              </code>
+            </div>
+          ) : (
+            <div className="mt-3">
+              <h4 className="mb-2 text-[14px] font-medium">Квота Gemini</h4>
+              {geminiLimits === null ? (
+                <p className="text-[14px] text-dim">Проверяю квоту…</p>
+              ) : geminiLimits === "error" ? (
+                <p className="text-[14px] text-dim">Квоту сейчас не получить</p>
+              ) : (
+                <div className="grid gap-3">
+                  {geminiLimits.windows.map((w) => {
+                    const pct = Math.max(0, Math.min(100, w.used));
+                    const low = w.used >= 80;
+                    return (
+                      <div key={w.minutes} className="min-w-0">
+                        <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-2 text-[14px]">
+                          <span className="font-medium">{windowLabel(w.minutes)}</span>
+                          <span className={low ? "font-semibold text-bad" : "text-dim"}>
+                            израсходовано {w.used}%
+                          </span>
+                        </div>
+                        <div className="h-2 w-full overflow-hidden rounded-full bg-raised">
+                          <div
+                            className={"h-full rounded-full " + (low ? "bg-bad" : "bg-accent")}
+                            style={{ width: pct + "%" }}
+                          />
+                        </div>
+                        {w.resetsAt && (
+                          <p className="mt-1 text-[12px] text-dim">обновится {localWhen(w.resetsAt)}</p>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {geminiLimits.at && <p className="text-[12px] text-dim">проверено {localWhen(geminiLimits.at)}</p>}
+                </div>
+              )}
+            </div>
+          )}
+          {modelError && <p className="mt-2 text-[13px] text-bad">{modelError}</p>}
+        </section>
+      )}
+
+      {limits && (
+        <section className="mt-4 border-t border-line pt-4">
+          <h3 className="mb-2 font-semibold">Квота Астры</h3>
+          {limits === "error" ? (
+            <p className="text-[14px] text-dim">Лимиты сейчас не получить</p>
+          ) : (
+            <div className="grid gap-3">
+              {limits.windows.map((w) => {
+                const pct = Math.max(0, Math.min(100, w.used));
+                const high = w.used >= 80;
+                return (
+                  <div key={w.minutes} className="min-w-0">
+                    <div className="mb-1 flex flex-wrap items-baseline justify-between gap-x-2 text-[14px]">
+                      <span className="font-medium">{windowLabel(w.minutes)}</span>
+                      <span className={high ? "font-semibold text-bad" : "text-dim"}>
+                        израсходовано {w.used}%
+                      </span>
+                    </div>
+                    <div className="h-2 w-full overflow-hidden rounded-full bg-raised">
+                      <div
+                        className={"h-full rounded-full " + (high ? "bg-bad" : "bg-accent")}
+                        style={{ width: pct + "%" }}
+                      />
+                    </div>
+                    <p className="mt-1 text-[12px] text-dim">обновится {localWhen(w.resetsAt)}</p>
+                  </div>
+                );
+              })}
+              {limits.resets.count > 0 && (
+                <p className="text-[13px] text-good">
+                  Есть бесплатный сброс: {limits.resets.count}
+                  {limits.resets.expiresAt ? `, сгорит ${localWhen(limits.resets.expiresAt)}` : ""}
+                </p>
+              )}
+              {limits.at && <p className="text-[12px] text-dim">проверено {localWhen(limits.at)}</p>}
+            </div>
+          )}
+        </section>
+      )}
+
+      {activity !== null && (
+        <section className="mt-4 border-t border-line pt-4">
+          <details>
+          <summary className="font-semibold">Кореш</summary>
+          <div className="mt-2">
+          {activity.length === 0 ? (
+            <p className="text-[14px] text-dim">Ещё не заходил с тех пор, как включили учёт</p>
+          ) : (
+            <div className="grid gap-4">
+              {activity.map((acc) => {
+                const week = Math.floor(Date.now() / 1000) - 7 * 86400;
+                const recent7 = acc.events.filter((e) => e.t >= week);
+                const visits = recent7.filter((e) => e.kind === "visit").length;
+                const games = recent7.filter((e) => e.kind === "match").length;
+                const reviews = recent7.filter((e) => e.kind === "review").length;
+                const questions = recent7.filter((e) => e.kind === "chat" || e.kind === "live").length;
+                const notable = acc.events.filter((e) => e.kind !== "visit");
+                const feed = (notable.length ? notable : acc.events).slice(0, 10);
+                return (
+                  <div key={String(acc.account)} className="grid min-w-0 gap-2">
+                    <div className="flex flex-wrap items-baseline justify-between gap-x-2 gap-y-0.5">
+                      <span className="font-medium [overflow-wrap:anywhere]">
+                        {acc.name || `ID ${acc.account}`}
+                      </span>
+                      <span className="text-[13px] text-dim">{seenText(acc.last_seen)}</span>
+                    </div>
+                    <p className="text-[13px] text-dim">
+                      За 7 дней: {visits} {plural(visits, "визит", "визита", "визитов")},{" "}
+                      {games} {plural(games, "катка", "катки", "каток")} ·{" "}
+                      {reviews} {plural(reviews, "разбор", "разбора", "разборов")},{" "}
+                      {questions} {plural(questions, "вопрос", "вопроса", "вопросов")}
+                    </p>
+                    {feed.length > 0 && (
+                      <ul className="grid gap-1 text-[13px]">
+                        {feed.map((ev, idx) => (
+                          <li
+                            key={`${ev.t}-${ev.kind}-${idx}`}
+                            className="flex min-w-0 items-baseline justify-between gap-2"
+                          >
+                            <span className="min-w-0 [overflow-wrap:anywhere]">{eventText(ev)}</span>
+                            <span className="shrink-0 text-[12px] text-dim">{localWhen(ev.t)}</span>
+                          </li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+          </div>
+          </details>
         </section>
       )}
 

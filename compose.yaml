@@ -10,6 +10,8 @@ services:
       HOST_PORT: ${PORT:-8765}
       ALLOWED_NET: ${ALLOWED_NET:-192.168.0.0/24},10.231.57.2/32
       DENY_IP: ${PROXY_IP:-}
+      ACTIVITY_DIR: /activity
+      AGY: "1"
       HOME: /tmp
       DOTA_ACCOUNT_ID: ${DOTA_ACCOUNT_ID:?Задайте DOTA_ACCOUNT_ID в .env}
     networks:
@@ -19,7 +21,7 @@ services:
           - coach-inner
     restart: unless-stopped
     mem_limit: 2300m
-    cpus: 2
+    cpus: 4
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
@@ -28,23 +30,27 @@ services:
     volumes:
       - replays:/data
       - codex_login:/codex
+      - agy_login:/agy
+      - activity:/activity:ro
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8765/health',timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 3
-      start_period: 8s
+      start_period: 30s
+      start_interval: 1s
     logging:
       options: {max-size: "5m", max-file: "3"}
 
   guest:
     profiles: [public]
-    image: dota-coach
-    build: .
+    image: dota-coach # built once, by coach
+    pull_policy: never
     environment:
       HOST_IP: ${BIND_IP:-192.168.0.5}
       HOST_PORT: ${PORT:-8765}
       ALLOWED_NET: 10.231.57.2/32
+      HIDE_LIMITS: "1"
       HOME: /tmp
       DOTA_ACCOUNT_ID: ${GUEST_ACCOUNT_ID:-}
       PUBLIC_URL: ${PUBLIC_URL:-}
@@ -69,14 +75,15 @@ services:
       interval: 20s
       timeout: 5s
       retries: 3
-      start_period: 8s
+      start_period: 30s
+      start_interval: 1s
     logging:
       options: {max-size: "5m", max-file: "3"}
 
   gate:
     profiles: [public]
     image: dota-coach
-    build: .
+    pull_policy: never
     command: ["python", "-Bu", "gate.py"]
     ports:
       - "${BIND_IP:-192.168.0.5}:8766:8766"
@@ -87,6 +94,7 @@ services:
       BACKEND_HOST: ${BIND_IP:-192.168.0.5}:${PORT:-8765}
       USERS: "${DOTA_ACCOUNT_ID}=http://coach-inner:8765 ${GUEST_ACCOUNT_ID:-}=http://guest-inner:8765"
       GATE_DATA: /data
+      ACTIVITY_DIR: /activity
       HOME: /tmp
     networks:
       default:
@@ -105,12 +113,14 @@ services:
       - /tmp:size=16m,mode=1777
     volumes:
       - gate_data:/data
+      - activity:/activity
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8766/health',timeout=3)"]
       interval: 20s
       timeout: 5s
       retries: 3
-      start_period: 8s
+      start_period: 30s
+      start_interval: 1s
     logging:
       options: {max-size: "5m", max-file: "3"}
 
@@ -124,6 +134,8 @@ networks:
 
 volumes:
   codex_login:
+  agy_login:
   replays:
   guest_replays:
   gate_data:
+  activity:

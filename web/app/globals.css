@@ -267,6 +267,19 @@ dialog {
   max-height: 86vh;
   padding: 24px;
 }
+/* The title and the close button stay in reach while a long dialog scrolls. */
+.dialog-head {
+  position: sticky;
+  top: -24px;
+  z-index: 1;
+  margin: -24px -24px 12px;
+  padding: 24px 24px 8px;
+  background: var(--card);
+}
+/* Brightening a grey button on white makes it vanish. */
+:root[data-theme="light"] .btn:hover:not(:disabled):not(.btn-primary) {
+  filter: brightness(0.96);
+}
 dialog[open] {
   animation: rise 0.28s cubic-bezier(0.2, 0.8, 0.2, 1);
 }

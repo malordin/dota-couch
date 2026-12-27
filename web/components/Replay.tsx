@@ -7,11 +7,11 @@ import { episodeAt, episodes, outcome, type Episode } from "@/lib/episodes";
 import { deathsIn, dynamicView, framing, killText, moments, type CameraMode, type Moment } from "@/lib/fight";
 import { plural, portrait, tm } from "@/lib/format";
 import { MAP_IMAGE, between, drawMap } from "@/lib/map";
-import { STATES, buildEpisode, buttonIcon, control, hard, label, sample } from "@/lib/replay";
+import { STATES, buildEpisode, buttonIcon, carries, control, hard, label, loadItemNames, sample } from "@/lib/replay";
 import { AdviceNote } from "./Advice";
 import Episodes from "./Episodes";
 import FightReview from "./FightReview";
-import ReviewNote, { hasReviewNote } from "./ReviewNote";
+import ReviewNote, { hasReviewNote, hasReviewText } from "./ReviewNote";
 import { Icon, Img } from "./ui";
 
 export type Scene = { t: number; until?: number; n: number };
@@ -43,12 +43,26 @@ function Face({ D, slot, size = "h-7 w-10" }: { D: Report; slot: number; size?: 
 }
 
 /** The answer to "what was this and what did I do wrong", before any detail. */
-function Summary({ k, D, fight, deaths, open }: { k: string; D: Report; fight?: Episode; deaths: Death[]; open: (t: number) => void }) {
+function Summary({
+  k,
+  D,
+  fight,
+  deaths,
+  hasNote,
+  open,
+}: {
+  k: string;
+  D: Report;
+  fight?: Episode;
+  deaths: Death[];
+  hasNote: boolean;
+  open: (t: number) => void;
+}) {
   // The whole fight, not just the seconds on screen.
   const mine = fight?.died ? D.players[D.player].dead.find(([t]) => t >= fight.from - 1 && t <= fight.to + 1) : undefined;
   const facts = mine && deaths.find((d) => Math.abs(d.t - mine[0]) < 1);
   const result = fight ? outcome(fight) : undefined;
-  const outnumbered = facts ? facts.enemies >= 2 && (facts.allies === 0 || facts.enemies - facts.allies >= 2) : false;
+  const outnumbered = facts ? facts.enemies >= 2 && (facts.allies === 0 || facts.enemies - facts.allies >= 3) : false;
   const from = fight ? Math.floor(fight.from) : 0;
   return (
     <section id="summary" className="card p-4">
@@ -106,7 +120,8 @@ function Summary({ k, D, fight, deaths, open }: { k: string; D: Report; fight?: 
           {fight ? "Ты выжил в этом эпизоде." : "Здесь никто не умер."}
         </p>
       )}
-      {fight && <FightReview key={k + from} k={k} from={from} to={Math.ceil(fight.to)} open={open} />}
+      {/* Quieter when the review already says something about this moment, but always there to ask. */}
+      {fight && <FightReview key={k + from} k={k} from={from} to={Math.ceil(fight.to)} open={open} subtle={hasNote} />}
     </section>
   );
 }
@@ -123,6 +138,7 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
   const [more, setMore] = useState(false);
   const [copied, setCopied] = useState(false);
   const [redraw, setRedraw] = useState(0);
+  const [namesVer, setNamesVer] = useState(0);
   const [camMode, setCamMode] = useState<CameraMode>("fight");
   const [logFilter, setLogFilter] = useState<"key" | "all">("key");
   const reduced = useReducedMotion();
@@ -152,14 +168,24 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
   }, []);
 
   useEffect(() => {
+    loadItemNames().then(() => {
+      setNamesVer((n) => n + 1);
+      setRedraw((n) => n + 1);
+    });
+  }, []);
+
+  useEffect(() => {
     request<Death[]>("/deaths?key=" + k)
       .then(setDeaths)
       .catch(() => setDeaths([]));
   }, [k]);
 
+  // The replay of a match just over is still on its way: asked again until it is here.
+  const [retry, setRetry] = useState(0);
   // Load the requested moment.
   useEffect(() => {
     let stale = false;
+    let later: ReturnType<typeof setTimeout>;
     const t = Math.max(0, Math.min(scene.t, D.duration));
     // A moment inside a fight opens the whole fight, standing at that moment.
     const inside = scene.until! > t ? undefined : fights.find((e) => t >= Math.min(e.from, e.open) - 2 && t <= e.until);
@@ -175,8 +201,14 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
         const start = Math.max(0, Math.floor(from) - 5);
         const span = Math.min(60, Math.max(48, Math.ceil(to) - start + 4));
         const end = start + span;
-        const x = await request<ReplayWindow>(`/api/window?key=${k}&start=${start}&end=${end}`);
+        const x = await request<ReplayWindow & { pending?: boolean }>(`/api/window?key=${k}&start=${start}&end=${end}`);
         if (stale) return;
+        if (x.pending) {
+          setError("Повтор ещё качается и разбирается. Откроется сам, обычно через пару минут.");
+          setLoading(false);
+          later = setTimeout(() => setRetry((n) => n + 1), 5000);
+          return;
+        }
         w = { ...x, start, end };
         cache.current = [w, ...cache.current].slice(0, 3);
       }
@@ -190,21 +222,23 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
       setLoading(false);
     });
     const top = root.current?.getBoundingClientRect().top ?? 0;
-    if (top < 0 || top > innerHeight * 0.4) root.current?.scrollIntoView({ block: "start", behavior: "instant" });
+    if (!retry && (top < 0 || top > innerHeight * 0.4)) root.current?.scrollIntoView({ block: "start", behavior: "instant" });
     return () => {
       stale = true;
+      clearTimeout(later);
     };
-  }, [scene, D, k]);
+  }, [scene, D, k, retry]);
 
-  const episode = useMemo(() => (win ? buildEpisode(D, win, startAt, endAt) : null), [D, win, startAt, endAt]);
+  const episode = useMemo(() => (win ? buildEpisode(D, win, startAt, endAt) : null), [D, win, startAt, endAt, namesVer]);
   const frame = useMemo(() => (win ? framing(D, win, startAt, endAt) : null), [D, win, startAt, endAt]);
   const casts = useMemo(
     () => (win && frame ? visibleCasts(win, 0).filter((c) => frame.show.has(c[1])) : []),
     [win, frame],
   );
+  const moves = useMemo(() => (win ? carries(D, win) : []), [D, win]);
   const allRows = useMemo(
-    () => (episode ? moments(D, episode.steps, episode.bands, casts, startAt, endAt, frame?.show, frame?.inFight) : []),
-    [D, episode, casts, startAt, endAt, frame],
+    () => (episode ? moments(D, episode.steps, episode.bands, casts, startAt, endAt, frame?.show, frame?.inFight, moves) : []),
+    [D, episode, casts, startAt, endAt, frame, moves, namesVer],
   );
   const rows = useMemo(
     () => (logFilter === "all" ? allRows : allRows.filter((r) => r.kind !== "cast" || (r.key && isKeyCast(r.key)))),
@@ -267,6 +301,7 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
       view,
       showMinimap: camMode !== "all",
       showAllHeroes: camMode === "all",
+      moves,
       redraw: () => setRedraw((n) => n + 1),
     });
   }, [win, cur, T, frame, images, background, casts, redraw, camMode, playing, reduced]);
@@ -355,7 +390,7 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
           className={
             "min-w-0 truncate " +
             (r.kind === "death" ? "font-bold " + (D.players[r.target ?? r.who].ally ? "text-bad" : "text-good") : "") +
-            (r.kind === "control" || r.kind === "fail" ? "font-semibold text-bad" : "")
+            (r.kind === "control" || r.kind === "fail" || r.kind === "move" ? "font-semibold text-bad" : "")
           }
         >
           {r.text}
@@ -374,12 +409,12 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
   );
 
   return (
-    <section ref={root} aria-label="Повтор эпизода" className="scroll-mt-20">
+    <section ref={root} aria-label="Повтор эпизода" className="@container scroll-mt-20">
       <Episodes D={D} time={Math.floor(T)} open={openEpisode} />
 
-      <div className="grid items-start gap-3 lg:grid-cols-[minmax(0,1.7fr)_minmax(320px,1fr)]">
-        <div className="min-w-0 overflow-hidden rounded-[20px] border border-line bg-[#10161b] text-white shadow-(--shadow)">
-          <div className="relative h-[clamp(320px,62vh,700px)]">
+      <div className="grid items-start gap-3 @min-[760px]:grid-cols-[minmax(0,1.7fr)_minmax(320px,1fr)]">
+        <div className="min-w-0 overflow-hidden rounded-[20px] border border-line bg-[#10161b] text-white shadow-(--shadow) @min-[760px]:sticky @min-[760px]:top-4">
+          <div className="relative aspect-square sm:aspect-auto sm:h-[clamp(320px,62vh,700px)]">
             <canvas id="map" ref={canvas} aria-label="Кто где был в этой драке" className="absolute inset-0 h-full w-full" />
             <div className="pointer-events-none absolute top-3 left-3 z-10 flex flex-wrap gap-1">
               {(
@@ -476,8 +511,27 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
                       {mine.name}
                     </b>
                   )}
+                  {!dead && moves.some((m) => T >= m.t && T <= m.end) && (
+                    <b className="ml-1 rounded-md bg-[#ffb347] px-1.5 text-[#16110f] uppercase">Тащат</b>
+                  )}
                 </span>
               </div>
+              {episode && episode.bands.length > 0 && (
+                <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-[#9cb0bc]">
+                  <span className="flex items-center gap-1">
+                    <i className="inline-block h-2 w-2 rounded-sm bg-[#ff8a72]" /> стан / контроль
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <i className="inline-block h-2 w-2 rounded-sm bg-[#c58bff]" /> сайленс
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <i className="inline-block h-2 w-2 rounded-sm bg-[#f5cf63]" /> рут / дизарм
+                  </span>
+                  <span className="flex items-center gap-1">
+                    <i className="inline-block h-2 w-2 rounded-sm bg-[#9d96b8]" /> мёртв
+                  </span>
+                </div>
+              )}
             </div>
             <select
               id="rate"
@@ -496,11 +550,20 @@ export default function Replay({ k, D, scene, open, onTime, help, review, advice
 
         <div className="grid min-w-0 gap-3">
           {hasReviewNote(review, scene.t, scene.until) ? (
-            <ReviewNote text={review!} at={scene.t} until={scene.until} open={openEpisode} />
+            <ReviewNote text={review!} at={scene.t} until={scene.until} score={D.score} open={openEpisode} />
           ) : (
             <AdviceNote messages={advice} at={T} open={openEpisode} />
           )}
-          {ready && <Summary k={k} D={D} fight={episodeAt(fights, startAt, endAt)} deaths={deaths} open={openEpisode} />}
+          {ready && (
+            <Summary
+              k={k}
+              D={D}
+              fight={episodeAt(fights, startAt, endAt)}
+              deaths={deaths}
+              hasNote={hasReviewText(review, scene.t, scene.until)}
+              open={openEpisode}
+            />
+          )}
 
           <section className="card p-2" aria-label="Что произошло">
             <div className="flex items-center justify-between gap-2 px-2 pt-1 pb-2">

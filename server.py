@@ -6,8 +6,13 @@ from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
 
 import ipaddress
+import logging
 import os
+import threading
+import time
 import replay
+
+log = logging.getLogger("coach")
 
 def parse_networks(value):
     return [ipaddress.ip_network(net.strip()) for net in value.split(",") if net.strip()]
@@ -186,12 +191,19 @@ coach.install(app, load)
 import chat
 
 chat.install(app)
+import agy
+
+agy.install(app)
 import live
+import screen
 
 live.install(app)
 import habits
 
 habits.install(app)
+import mistakes
+
+mistakes.install(app)
 
 from starlette.middleware.base import BaseHTTPMiddleware
 
@@ -212,10 +224,31 @@ async def local_only(req, call_next):
         or req.headers.get("host") not in (public, "127.0.0.1:8765")
         or req.headers.get("origin") not in (None, "http://" + public)
     ):
+        log.warning(
+            "403 %s %s от %s, host=%r origin=%r", req.method, req.url.path,
+            req.client and req.client.host, req.headers.get("host"), req.headers.get("origin"),
+        )
         return PlainTextResponse("Forbidden", 403)
     if req.url.path == "/health":
         return PlainTextResponse("ok")
-    response = await call_next(req)
+    if req.url.path == "/busy":  # asked by deploy.sh before it restarts the app
+        return PlainTextResponse("yes" if live.busy() else "no")
+    started = time.monotonic()
+    try:
+        response = await call_next(req)
+    except Exception:
+        log.exception("%s %s?%s упал", req.method, req.url.path, req.url.query)
+        raise
+    # The page asks for news every second: only its failures are worth a line.
+    if (req.method, req.url.path, response.status_code) == ("GET", "/live/chat", 200):
+        log_line = log.debug if time.monotonic() - started > 1 else None
+    else:
+        log_line = log.info
+    # A streamed answer is still going at this point: the time is to its first byte.
+    log_line and log_line(
+        "%s %s?%s %s %d мс от %s %r", req.method, req.url.path, req.url.query, response.status_code,
+        (time.monotonic() - started) * 1000, req.client.host, req.headers.get("user-agent", "")[:120],
+    )
     response.headers["X-Frame-Options"] = "DENY"
     response.headers["Referrer-Policy"] = "no-referrer"
     response.headers["X-Content-Type-Options"] = "nosniff"
@@ -224,4 +257,5 @@ async def local_only(req, call_next):
 
 app.add_middleware(BaseHTTPMiddleware, dispatch=local_only)
 if __name__ == "__main__":
+    threading.Thread(target=screen.warm, daemon=True).start()
     uvicorn.run(app, host="0.0.0.0", port=port, proxy_headers=False, access_log=False)

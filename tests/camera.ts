@@ -2,6 +2,7 @@
 import assert from "node:assert/strict";
 import type { Cast, Report, Window } from "../web/lib/api";
 import { deathKey, dynamicView, framing, moments } from "../web/lib/fight";
+import { carries, label, moveText } from "../web/lib/replay";
 
 function makePlayer(i: number, dead: [number, string][] = []) {
   return {
@@ -217,4 +218,32 @@ assert.equal(m4.find((d) => d.target === 6)?.outside, undefined);
 assert.equal(m4.find((d) => d.target === 7)?.outside, undefined);
 assert.equal(m4.find((d) => d.target === 2)?.outside, true);
 
+// Internal Valve item keys resolve to readable Dota item names without waiting for /live/names.
+assert.equal(label(D1, "item_invis_sword"), "Shadow Blade");
+assert.equal(label(D1, "InvisSword"), "Shadow Blade");
+assert.equal(label(D1, "item_sheepstick"), "Scythe of Vyse");
+
+// dynamicView leaves ample padding around edge heroes so portraits and hit tags are not clipped.
+assert.ok(v1[2] - 300 >= 1000, `camera right edge should leave margin past hero at x=300: ${v1}`);
+assert.ok(0 - v1[0] >= 1000, `camera left edge should leave margin past hero at x=0: ${v1}`);
+
 console.log("OK: camera");
+
+// Being dragged: Skewer moves the player 900 units, an ally's short nudge is not reported.
+{
+  const at = (t: number, x: number) => ({ t, units: makeUnits(Array.from({ length: 10 }, (_, i) => [i ? 0 : x, 0])) });
+  const W = {
+    frames: [at(10, 0), at(11, 0), at(11.6, 500), at(12.2, 900), at(14, 950)],
+    events: [
+      [11, "MODIFIER_ADD", "hero5", "hero0", "modifier_magnataur_skewer_impact", 1],
+      [12.2, "MODIFIER_REMOVE", "hero5", "hero0", "modifier_magnataur_skewer_impact", 1],
+      [13, "MODIFIER_ADD", "hero5", "hero0", "modifier_knockback", 1],
+      [13, "MODIFIER_ADD", "hero0", "hero0", "modifier_item_forcestaff_active", 1],
+    ],
+  } as unknown as Window;
+  const moves = carries(D1, W);
+  assert.equal(moves.length, 1);
+  assert.deepEqual([moves[0].by, moves[0].dist, moves[0].from], [5, 900, [0, 0]]);
+  assert.equal(moveText(moves[0]), "Тебя увезли Skewer на 900");
+}
+console.log("carried: ok");

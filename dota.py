@@ -1,6 +1,6 @@
 """Current game facts for the coach, so it doesn't answer from memory: items, neutrals, heroes, matchups, meta."""
 
-import collections, io, json, math, re, time
+import collections, functools, io, json, logging, math, re, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
 import httpx
@@ -20,25 +20,57 @@ def heroes():
     return opendota("heroes.json", "constants/heroes", 7)
 
 
+def abilities():
+    return opendota("abilities.json", "constants/abilities", 7)
+
+
 def ability_name(key):
-    return (opendota("abilities.json", "constants/abilities", 7).get(key) or {}).get("dname") or key
+    return (abilities().get(key) or {}).get("dname") or key
 
 
 def cooldown(key):
     """Base cooldown of an ability at its highest level, 0 if unknown."""
-    value = (opendota("abilities.json", "constants/abilities", 7).get(key) or {}).get("cd") or 0
+    value = (abilities().get(key) or {}).get("cd") or 0
     return float(value[-1] if isinstance(value, list) else value)
 
 
 def ability_key(name):
     """The constants key of an ability, from the class name a replay uses."""
     known = opendota("abilities.json", "constants/abilities", 7)
-    return next((key for key in known if plain(key) == plain(name)), name)
+    p = plain(name)
+    hit = next((key for key in known if plain(key) == p), None)
+    if hit:
+        return hit
+    if "_" in name:
+        hero, rest = name.split("_", 1)
+        hp, rp = plain(hero), plain(rest)
+        hit = next(
+            (
+                key
+                for key, info in known.items()
+                if plain(key).startswith(hp) and plain(info.get("dname") or "") == rp
+            ),
+            None,
+        )
+        if hit:
+            return hit
+    return name
 
 
 def is_ultimate(name):
-    """An ultimate worth pressing in a fight, given its replay class name."""
-    return cooldown(ability_key(name)) >= 30
+    """An active ultimate worth pressing in a fight, given its replay class name."""
+    known = abilities()
+    key = ability_key(name)
+    info = known.get(key) or {}
+    beh = info.get("behavior")
+    if beh == "Passive" or (isinstance(beh, list) and "Passive" in beh and not (set(beh) - {"Passive", "Hidden"})):
+        return False
+    value = info.get("cd") or 0
+    try:
+        cd = float(value[-1] if isinstance(value, list) else value)
+    except (TypeError, ValueError, IndexError):
+        cd = 0.0
+    return cd >= 30
 
 
 def art_top(unit):
@@ -96,8 +128,12 @@ def plain(name):
     return re.sub(r"[^a-z0-9]", "", name.lower())
 
 
+# The game renamed the hero, the constants keep the old name.
+RENAMED = {"outworlddestroyer": "outworlddevourer"}
+
+
 def find_hero(name):
-    wanted = plain(name)
+    wanted = RENAMED.get(plain(name), plain(name))
     for hero in heroes().values():
         if wanted in (plain(hero["localized_name"]), plain(hero["name"].removeprefix("npc_dota_hero_"))):
             return hero
@@ -115,6 +151,66 @@ def effects(item, limit):
     return " ".join(stats + does).replace("\n", " ")[:limit]
 
 
+def pictures(paths):
+    """Icons of the game by their CDN paths, kept on disk: {path: picture}, without those that are not there."""
+
+    def one(path):
+        file = DATA / "icons" / "-".join(path.split("?")[0].split("/")[-2:])
+        if not file.exists():
+            answer = httpx.get(CDN + path, timeout=16)
+            if answer.status_code != 200:
+                return path, None
+            file.parent.mkdir(exist_ok=True)
+            tmp = file.with_name(f"{file.name}.{threading.get_ident()}.tmp")
+            tmp.write_bytes(answer.content)
+            tmp.replace(file)
+        return path, Image.open(file).convert("RGB")
+
+    with ThreadPoolExecutor(8) as pool:
+        return {path: picture for path, picture in pool.map(one, set(paths)) if picture}
+
+
+@functools.cache
+def item_icons():
+    """(every item's icon by key, the keys that go in the neutral slot)."""
+    shop = {k: v for k, v in items().items() if v.get("dname") and v.get("img") and not k.startswith("recipe")}
+    got = pictures(v["img"] for v in shop.values())
+    return {k: got[v["img"]] for k, v in shop.items() if v["img"] in got}, {k for k, v in shop.items() if not v.get("cost")}
+
+
+@functools.cache
+def ability_icons():
+    """The ability icons of every hero: {unit: [pictures]}."""
+    kits, every = opendota("hero_abilities.json", "constants/hero_abilities", 7), abilities()
+    paths = {
+        unit: [every[a]["img"] for a in kit.get("abilities", []) if a != "generic_hidden" and every.get(a, {}).get("img")]
+        for unit, kit in kits.items()
+    }
+    got = pictures(path for found in paths.values() for path in found)
+    return {unit: [got[p] for p in found if p in got] for unit, found in paths.items() if any(p in got for p in found)}
+
+
+def reference():
+    """The labelled item icons the screenshots are read against."""
+    try:
+        return [("jpg", sheet())]
+    except Exception as e:
+        logging.getLogger("coach").warning("Item sheet failed", exc_info=True)
+        return []
+
+
+def dispel(item):
+    """What the item dispels and whether its own effect can be dispelled. The cut descriptions lose both."""
+    out = []
+    if gives := re.search(r"Dispel Type: (Basic|Strong)", effects(item, 2000)):
+        out.append("даёт " + ("обычное" if gives[1] == "Basic" else "сильное") + " развеивание")
+    took = {"Yes": "эффект снимается развеиванием", "Strong Dispels Only": "эффект снимается только сильным развеиванием",
+            "No": "эффект не снимается"}.get(item.get("dispellable"))
+    if took:
+        out.append(took)
+    return " [" + "; ".join(out) + "]" if out else ""
+
+
 def neutrals():
     """Neutral artifacts and enchantments seen in the matches stored here, most used first."""
     seen = collections.Counter()
@@ -125,11 +221,21 @@ def neutrals():
     return [name for name, _ in seen.most_common()]
 
 
+_catalog = [0.0, ""]
+
+
 def catalog():
     """Every item of the current patch with its effect, for the system prompt."""
+    # Rebuilt once in a quarter of an hour: it reads every stored match, and each question needs it.
+    if time.time() - _catalog[0] > 900:
+        _catalog[:] = time.time(), _build_catalog()
+    return _catalog[1]
+
+
+def _build_catalog():
     shop = items()
     bought = sorted(
-        (x["dname"], x["cost"], effects(x, 110))
+        (x["dname"], x["cost"], effects(x, 110) + dispel(x))
         for name, x in shop.items()
         if x.get("cost") and x.get("dname") and not name.startswith("recipe")
     )
@@ -144,8 +250,15 @@ def catalog():
 
 
 def names():
-    """In-game English names of heroes and items with their pictures, for icons in answers."""
-    out = {x["dname"]: CDN + x["img"] for n, x in items().items() if x.get("dname") and not n.startswith("recipe")}
+    """In-game English names of heroes, items and abilities with their pictures, for icons in answers."""
+    # Abilities too, or "Blink Strike" reads as the Blink item. Items and heroes win a shared name.
+    out = {
+        x["dname"]: CDN + x["img"]
+        for x in abilities().values()
+        # "+250 Gold", "Cold Snap (AD)", "APPLICATION DAMAGE:" are data rows, not names anybody writes.
+        if x.get("dname") and x.get("img") and not re.search(r"^\+|[(:]", x["dname"])
+    }
+    out.update({x["dname"]: CDN + x["img"] for n, x in items().items() if x.get("dname") and not n.startswith("recipe")})
     out.update({x["localized_name"]: CDN + x["img"] for x in heroes().values()})
     return out
 
@@ -227,7 +340,7 @@ def install(server):
         """Full description of items by English name, including neutral artifacts and enchantments."""
         wanted = {plain(n) for n in names[:12]}
         return [
-            {"name": x["dname"], "cost": x.get("cost"), "does": effects(x, 600), "notes": (x.get("notes") or "")[:300],
+            {"name": x["dname"], "cost": x.get("cost"), "does": effects(x, 600) + dispel(x), "notes": (x.get("notes") or "")[:300],
              "components": x.get("components")}
             for x in items().values()
             if x.get("dname") and plain(x["dname"]) in wanted

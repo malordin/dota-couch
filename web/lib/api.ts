@@ -142,6 +142,8 @@ export type Status = {
   verified: boolean;
   auto_count: number;
   device: { state: "idle" | "starting" | "code" | "ready" | "error"; code?: string };
+  provider?: "astra" | "gemini";
+  review_ready?: boolean;
   /** stale: the review was written before the detailed match data arrived. */
   ai?: {
     state: "none" | "queued" | "running" | "ready" | "error";
@@ -172,6 +174,74 @@ export type LiveHistoryItem = {
   key: string | null;
 };
 
+export type KeyFightHero = {
+  damage: number;
+  healing: number;
+  buyback: boolean;
+  idle: boolean;
+  used: string[];
+};
+
+export type KeyFight = {
+  start: number;
+  end: number;
+  gold: number;
+  score: number;
+  kills: number;
+  lost: number;
+  lead: number[];
+  deaths: [number, number, string][];
+  fell: [number, boolean, string][];
+  roshan: boolean | null;
+  heroes: KeyFightHero[];
+};
+
+export type MistakeItem = {
+  t: number;
+  from: number;
+  until: number;
+  is_fight: boolean;
+  range?: boolean;
+  scope: "macro" | "micro";
+  tags: string[];
+  title: string;
+  facts: string[];
+  cost: string[];
+  fix: string[];
+  score: number;
+};
+
+export type MistakeBuild = {
+  title: string;
+  items: { name: string; cost: number; why: string }[];
+};
+
+export type MistakeHabit = {
+  id: string;
+  title: string;
+  stat: string;
+  remind: string;
+  repeated: boolean;
+};
+
+/** What a support is judged by: ready lines by topic, and observer wards over the game, in seconds. */
+export type MistakeSupport = {
+  lines: Record<string, string[]>;
+  observers: number[];
+  gaps: [number, number][];
+  duration: number;
+};
+
+export type MistakesData = {
+  available: boolean;
+  reason?: string;
+  summary?: string;
+  items?: MistakeItem[];
+  build?: MistakeBuild | null;
+  habits?: MistakeHabit[];
+  support?: MistakeSupport | null;
+};
+
 /** What Dota itself reports about the player's own hero during a match. */
 export type LiveGame = {
   clock: number;
@@ -196,6 +266,8 @@ export type LiveGame = {
 
 export type LiveState = {
   ready: boolean;
+  provider?: "astra" | "gemini";
+  login_command?: string;
   busy: boolean;
   messages: ChatMessage[];
   game: LiveGame | null;
@@ -205,6 +277,15 @@ export type LiveState = {
   alert: { id: string; text: string } | null;
   /** What the coach is thinking about unprompted (a hotkey screenshot, a death), and why that last failed. */
   asking: string;
+  /** The unprompted answer as far as it is written. */
+  draft?: string;
+  /** What the window over the game last let the coach see. */
+  /** Heroes are being picked. */
+  picking?: boolean;
+  /** Screenshots the Windows program sent by itself, the newest last, with what became of each. */
+  shots?: { id: number; kind: string; state: "reading" | "ok" | "no" | "same"; text: string }[];
+  /** The server has the Windows program to download. */
+  overlay?: boolean;
   problem: string;
   /** The stored match the game last talked about. */
   report: string | null;
@@ -213,7 +294,7 @@ export type LiveState = {
 };
 
 /** Posts a question and feeds the answer to `update` as it is written. */
-export async function ask(path: string, body: unknown, update: (text: string, lookingUp: boolean) => void) {
+export async function ask(path: string, body: unknown, update: (text: string, lookingUp: boolean, stage?: string) => void) {
   const response = await fetch(path, {
     method: "POST",
     headers: { "X-Coach": "1", "Content-Type": "application/json" },
@@ -236,9 +317,10 @@ export async function ask(path: string, body: unknown, update: (text: string, lo
       if (!line) continue;
       const event = JSON.parse(line);
       if (event.error) throw new Error(event.error);
+      if (event.cancelled) throw new Error("");
       if (event.delta) answer += event.delta;
       if (event.text !== undefined) answer = event.text;
-      update(answer, Boolean(event.tool));
+      update(answer, Boolean(event.tool), event.stage);
     }
   }
 }

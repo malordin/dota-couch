@@ -26,7 +26,7 @@ function Heads({ D, slots, ally }: { D: Report; slots: number[]; ally: boolean }
       key={n}
       src={portrait(D.players[i].unit)}
       alt={"погиб " + D.players[i].hero}
-      className={"h-6 w-8 rounded object-cover ring-1 " + (i === D.player ? "ring-ink ring-2" : ally ? "ring-bad" : "ring-good")}
+      className={"h-6 w-8 rounded object-cover ring-1 " + (i === D.player ? "ring-ink ring-2" : ally ? "ring-good" : "ring-bad")}
     />
   ));
 }
@@ -171,9 +171,17 @@ export default memo(function Episodes({ D, time, open }: Props) {
                     {[e.gold ? signedK(e.gold) + " золота" : "", buildingName(e.buildings)].filter(Boolean).join(" · ")}
                   </span>
                 </span>
-                <span className="flex gap-0.5 max-sm:hidden" title="Погибшие: красная рамка твои, зелёная враги">
-                  <Heads D={D} slots={e.lost} ally />
-                  <Heads D={D} slots={e.killed} ally={false} />
+                <span className="flex items-center gap-2 max-sm:hidden" title="Погибшие: зелёная рамка свои, красная враги">
+                  {e.lost.length > 0 && (
+                    <span className="flex gap-0.5">
+                      <Heads D={D} slots={e.lost} ally />
+                    </span>
+                  )}
+                  {e.killed.length > 0 && (
+                    <span className="flex gap-0.5">
+                      <Heads D={D} slots={e.killed} ally={false} />
+                    </span>
+                  )}
                 </span>
               </button>
             ))}
