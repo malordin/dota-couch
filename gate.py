@@ -403,6 +403,28 @@ def make_app(
         res.delete_cookie("gate", path="/", secure=True, httponly=False, samesite="lax")
         return res
 
+    trusted = set()  # tokens a backend has accepted
+
+    async def refuse_stranger(req):
+        """A screenshot is up to 25 MB and the gate has 192: who sends it is asked before it is read."""
+        token = req.headers.get("x-token", "")
+        if token in trusted:
+            return None
+        down = False
+        if token and len(token) <= 128 and token.isascii() and req.headers.get("x-coach") == "1":
+            headers = {"host": bhost, "x-coach": "1", "x-token": token}
+            for backend in set(user_map.values()):
+                try:
+                    # An empty log: writes nothing, and only the right backend accepts it.
+                    answer = await backend_client().post(backend + "/live/log", content=b"", headers=headers)
+                except httpx.HTTPError:
+                    down = True
+                    continue
+                if answer.status_code == 200:
+                    trusted.add(token)
+                    return None
+        return PlainTextResponse("Bad Gateway", 502) if down else PlainTextResponse("Forbidden", 403)
+
     async def machine_proxy(req, limit):
         body = await read_body(req, limit)
         if body is None:
@@ -428,7 +450,7 @@ def make_app(
                 last_403 = upstream
                 continue
             # A program reporting what it does or looking for a newer one is not its owner playing.
-            if 200 <= upstream.status_code < 300 and req.url.path not in ("/live/log", "/live/update"):
+            if 200 <= upstream.status_code < 300 and req.url.path not in ("/live/log", "/live/update", "/live/card"):
                 record_activity(aid, "game")
             return copy_response(upstream)
         if had_error:
@@ -469,8 +491,10 @@ def make_app(
         if backend_req.url.path != req.url.path:
             return PlainTextResponse("Not Found", 404)
 
-        record_activity(account_id, visit=True)
         path = req.url.path
+        # The window of the program asks for news every second from the tray: that is not its owner looking.
+        if not (req.method == "GET" and path == "/live/chat"):
+            record_activity(account_id, visit=True)
         buffered = req.method == "GET" and path in ("/api/report", "/personal/status")
         try:
             upstream = await client.send(backend_req, stream=not buffered)
@@ -549,8 +573,8 @@ def make_app(
         if req.method == "POST" and path == "/gsi":
             return await machine_proxy(req, MAX_GSI_BODY)
         if req.method == "POST" and path == "/live/shot":
-            return await machine_proxy(req, MAX_BODY)
-        if req.method == "POST" and path in ("/live/log", "/live/update"):
+            return await refuse_stranger(req) or await machine_proxy(req, MAX_BODY)
+        if req.method == "POST" and path in ("/live/log", "/live/update", "/live/card"):
             return await machine_proxy(req, MAX_GSI_BODY)
 
         account_id = verify_session(req.cookies.get("__Host-session", ""), secret)

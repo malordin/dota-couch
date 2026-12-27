@@ -214,7 +214,8 @@ def dispel(item):
 def neutrals():
     """Neutral artifacts and enchantments seen in the matches stored here, most used first."""
     seen = collections.Counter()
-    for file in DATA.glob("[0-9]*.json"):
+    # The last forty matches show every artifact in play; reading all of them grows with each game played.
+    for file in sorted(DATA.glob("[0-9]*.json"), key=lambda f: f.stat().st_mtime)[-40:]:
         for player in json.loads(file.read_text()).get("players", []):
             for entry in player.get("neutral_item_history") or []:
                 seen.update(x for x in (entry.get("item_neutral"), entry.get("item_neutral_enhancement")) if x)

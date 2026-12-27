@@ -108,11 +108,21 @@ fn dota() -> Option<Area> {
         }
         let mut corner: POINT = zeroed();
         let mut area: RECT = zeroed();
-        if GetClientRect(window, &mut area) == 0 || ClientToScreen(window, &mut corner) == 0 || area.right <= 0 {
+        // A window being minimised can have a width and no height: cutting zones out of it would crash.
+        if GetClientRect(window, &mut area) == 0
+            || ClientToScreen(window, &mut corner) == 0
+            || area.right <= 0
+            || area.bottom <= 0
+        {
             return None;
         }
         Some(Area { x: corner.x, y: corner.y, width: area.right, height: area.bottom })
     }
+}
+
+/// Whether the game is running at all, in front or not.
+fn dota_open() -> bool {
+    unsafe { !FindWindowW(null(), wide("Dota 2").as_ptr()).is_null() }
 }
 
 /// The pixels of the area, four bytes each, blue first, top row first.
@@ -179,7 +189,7 @@ fn post(agent: &ureq::Agent, address: &str, token: &str, picture: &[u8], test: b
 }
 
 /// Asks the server for a newer program than the build this one is. None: this is the newest.
-fn newer(agent: &ureq::Agent, address: &str, token: &str, build: &str) -> Result<Option<Vec<u8>>, String> {
+fn newer(agent: &ureq::Agent, address: &str, token: &str, build: &str, key: &str) -> Result<Option<Vec<u8>>, String> {
     let request = agent.post(address).config().timeout_global(Some(Duration::from_secs(60))).build();
     let mut response = request
         .header("x-coach", "1")
@@ -189,7 +199,13 @@ fn newer(agent: &ureq::Agent, address: &str, token: &str, build: &str) -> Result
     match response.status().as_u16() {
         204 => Ok(None),
         200 => {
+            let signature = response.headers().get("x-signature").and_then(|value| value.to_str().ok());
+            let signature = signature.unwrap_or_default().to_string();
             let program = response.body_mut().read_to_vec().map_err(|error| format!("не скачалось: {error}"))?;
+            // A copy downloaded before there were signatures has no key: it takes one update on trust and gets it.
+            if !key.is_empty() && !crate::signed(key, &program, &signature) {
+                return Err("подпись обновления не сошлась, оставляю как есть: скачай программу заново".into());
+            }
             // Cut off or something else than the program: the settings at the very end would not read.
             let whole = program.starts_with(b"MZ")
                 && crate::settings(&program).is_some_and(|inside| {
@@ -224,6 +240,10 @@ enum Msg {
     OpenSettings,
     Page(String),
     Sent { id: u64, picture: Vec<u8>, result: String },
+    /// The server turned out not to have this one: the next click sends it again.
+    Forget(u64),
+    /// The coach page has loaded and works.
+    Up,
     Tested(String),
     Update(Result<Option<Vec<u8>>, String>),
 }
@@ -247,6 +267,10 @@ struct App {
     file: Option<PathBuf>,
     default_url: String,
     token: String,
+    /// What the server signs updates with. Empty in a copy downloaded before that.
+    key: String,
+    /// The coach page is loaded. Without it an error page of the browser is what the player sees.
+    up: bool,
     /// The file this program runs from, and which build it is.
     exe: PathBuf,
     build: String,
@@ -286,9 +310,13 @@ struct App {
 }
 
 impl App {
-    fn url(&self) -> &str {
-        let url = if self.config.url.is_empty() { &self.default_url } else { &self.config.url };
-        url.trim_end_matches('/')
+    fn url(&self) -> String {
+        crate::address(if self.config.url.is_empty() { &self.default_url } else { &self.config.url })
+    }
+
+    fn load_coach(&mut self) {
+        self.up = false;
+        let _ = self.page.load_url(&format!("{}/?overlay", self.url()));
     }
 
     /// The screen without the coach window on it: it often lies right over what is being read.
@@ -322,10 +350,15 @@ impl App {
         self.play(ALREADY);
         let slot = slot.map(|slot| format!("&slot={slot}")).unwrap_or_default();
         let address = format!("{}/live/shot?same={id}{slot}", self.url());
-        let (agent, token) = (self.agent.clone(), self.token.clone());
+        let (agent, token, proxy) = (self.agent.clone(), self.token.clone(), self.proxy.clone());
         std::thread::spawn(move || {
             let request = agent.post(&address).config().timeout_global(Some(Duration::from_secs(10))).build();
-            let _ = request.header("x-coach", "1").header("x-token", &token).send(&[][..]);
+            let answered = request.header("x-coach", "1").header("x-token", &token).send(&[][..]);
+            let body = answered.ok().and_then(|mut response| response.body_mut().read_to_string().ok());
+            let body = body.and_then(|text| serde_json::from_str::<Value>(&text).ok());
+            if body.is_some_and(|body| body["resend"] == true) {
+                let _ = proxy.send_event(Msg::Forget(id));
+            }
         });
     }
 
@@ -347,12 +380,23 @@ impl App {
             if self.window.fullscreen().is_some() {
                 self.expand(false);
             }
+            // The focus goes back only if it is here: hidden by the hotkey in the middle of a fight, the window
+            // must not throw the player out of Dota into whatever was open before it.
+            let ours = unsafe { GetForegroundWindow() } == self.window.hwnd() as HWND;
             self.window.set_visible(false);
-            unsafe { SetForegroundWindow(self.game) };
+            if ours {
+                unsafe { SetForegroundWindow(self.game) };
+            }
+            if self.in_settings {
+                self.take_hotkey(); // in case it was hidden while a key was being chosen
+            }
             note("окно спрятано");
             return;
         }
         note("окно показано");
+        if !self.up && !self.in_settings {
+            self.load_coach(); // the server or the network was not there when it was loaded
+        }
         self.game = unsafe { GetForegroundWindow() };
         self.window.set_visible(true);
         // It may have been minimised before it was hidden, and focus alone does not bring that back.
@@ -425,6 +469,9 @@ impl App {
     }
 
     fn show_log(&self) {
+        if !self.in_settings {
+            return; // six pictures turned into text during the game for nobody
+        }
         let shots: Vec<Value> = self
             .log
             .iter()
@@ -450,7 +497,7 @@ impl App {
         self.in_settings = false;
         note("назад к тренеру");
         self.take_hotkey(); // in case a new key was being chosen
-        let _ = self.page.load_url(&format!("{}/?overlay", self.url()));
+        self.load_coach();
     }
 
     /// A message from the settings page.
@@ -470,6 +517,7 @@ impl App {
             Some("save") => {
                 let Ok(mut config) = serde_json::from_value::<Config>(message["config"].clone()) else { return };
                 config.window = self.config.window;
+                config.url = crate::address(&config.url);
                 self.config = config;
                 self.save();
                 self.take_hotkey();
@@ -592,8 +640,9 @@ impl App {
         let _ = std::fs::remove_file(crate::old(&self.exe));
         let address = format!("{}/live/update", self.url());
         let (agent, token, build, proxy) = (self.agent.clone(), self.token.clone(), self.build.clone(), self.proxy.clone());
+        let key = self.key.clone();
         std::thread::spawn(move || {
-            let _ = proxy.send_event(Msg::Update(newer(&agent, &address, &token, &build)));
+            let _ = proxy.send_event(Msg::Update(newer(&agent, &address, &token, &build, &key)));
         });
     }
 
@@ -616,7 +665,7 @@ impl App {
             }
         };
         // Unasked it restarts only when that interrupts nothing: not over a game and not under the player's hands.
-        let playing = unsafe { !FindWindowW(null(), wide("Dota 2").as_ptr()).is_null() };
+        let playing = dota_open();
         let in_use = self.window.is_visible() && unsafe { GetForegroundWindow() } == self.window.hwnd() as HWND;
         if !(asked || first) && (playing || in_use) {
             return note("есть новая версия: поставлю, когда Dota будет закрыта");
@@ -687,9 +736,17 @@ impl App {
         if self.window.is_visible() && self.window.is_minimized() {
             note("окно свёрнуто: прячу, вернётся по клавише");
             self.window.set_visible(false);
+            if self.in_settings {
+                self.take_hotkey();
+            }
         }
         if Instant::now() >= self.check_at {
-            self.look_for_update();
+            // Not over a game: the download would be thrown away and only cost the ping.
+            if !self.first_check && dota_open() {
+                self.check_at = Instant::now() + Duration::from_secs(600);
+            } else {
+                self.look_for_update();
+            }
         }
         if self.looked_at.elapsed() >= Duration::from_secs(2) {
             self.looked_at = Instant::now();
@@ -754,12 +811,22 @@ impl App {
                 let hero = crate::column(at.x - screen.x, screen.width, screen.height);
                 if crate::portrait(hero) {
                     note(&format!("клик {},{} по портрету {hero}", at.x, at.y));
+                    // The panel of the click before is still waited for: take it now or it is lost. Without the
+                    // portrait's number, for the game may already show this one: the abilities say whose it is.
+                    let early = self.hero_at.take().filter(|(due, _)| {
+                        due.saturating_duration_since(Instant::now()) <= Duration::from_millis(200)
+                    });
+                    if early.is_some() {
+                        let panel = screen.cut(self.config.zone("panel", screen.width, screen.height));
+                        self.send("hero", panel, None);
+                    }
                     // Dota redraws the panel at once; a longer wait lets the next click overtake this one.
                     self.hero_at = Some((Instant::now() + Duration::from_millis(300), hero));
                 } else {
                     note(&format!("клик {},{} по часам", at.x, at.y));
                 }
-            } else {
+            } else if at.y < screen.y + screen.height / 10 {
+                // Only near misses, to check the area by: every click of a match was sent to the server.
                 note(&format!("клик {},{} не по портретам {portraits:?}", at.x, at.y));
             }
         }
@@ -787,6 +854,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
     };
     let default_url = inside.remove("url").unwrap_or_default();
     let token = inside.remove("token").unwrap_or_default();
+    let key = inside.remove("key").unwrap_or_default();
     let build = inside.remove("build").unwrap_or_default();
     // Started by an update of a hidden program: stay out of the way.
     let hidden = std::env::args().any(|argument| argument == "--hidden");
@@ -826,7 +894,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         .with_skip_taskbar(true)
         .build(&events)?;
 
-    let url = if config.url.is_empty() { &default_url } else { &config.url };
+    let url = crate::address(if config.url.is_empty() { &default_url } else { &config.url });
     note(&format!(
         "запуск: сборка {build}, файл {}, экран {}x{}, масштаб {}, окно {width}x{height} в {left},{top}, тренер {url}, настройки {}",
         exe.display(),
@@ -844,14 +912,15 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             page.headers_mut().insert(CONTENT_TYPE, HeaderValue::from_static("text/html; charset=utf-8"));
             page
         })
-        .with_url(format!("{}/?overlay", url.trim_end_matches('/')))
+        .with_url(format!("{url}/?overlay"))
         .with_initialization_script(REPORT)
         .with_on_page_load_handler(|event, url| {
             let what = match event {
                 PageLoadEvent::Started => "грузится",
                 PageLoadEvent::Finished => "загружена",
             };
-            note(&format!("страница {what}: {url}"));
+            // Without what follows "?": a Steam sign-in carries its proof there.
+            note(&format!("страница {what}: {}", url.split(['?', '#']).next().unwrap_or_default()));
         })
         .with_ipc_handler(move |request| {
             if let Some(text) = request.body().strip_prefix("log:") {
@@ -861,6 +930,8 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             } else if request.body() == "settings" {
                 // The only thing the server's page may ask for.
                 let _ = told.send_event(Msg::OpenSettings);
+            } else if request.body() == "up" {
+                let _ = told.send_event(Msg::Up);
             }
         })
         .build(&window)?;
@@ -887,6 +958,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         .build();
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .http_status_as_error(false) // the server says in words what is wrong
+        .max_redirects(0) // the token goes to the coach's address and nowhere it might point to
         .tls_config(tls)
         .build()
         .into();
@@ -900,6 +972,8 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         file,
         default_url,
         token,
+        key,
+        up: false,
         exe,
         build,
         check_at: Instant::now(),
@@ -953,6 +1027,8 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(Msg::Page(message)) => app.told(&message),
             Event::UserEvent(Msg::Tested(text)) => app.tell("tested", json!(text)),
             Event::UserEvent(Msg::Update(found)) => app.updated(found),
+            Event::UserEvent(Msg::Forget(id)) => app.forget(id),
+            Event::UserEvent(Msg::Up) => app.up = true,
             Event::UserEvent(Msg::Sent { id, picture, result }) => {
                 // The sound follows the answer: it says the coach has the picture.
                 if result == "отправлено" {
@@ -960,6 +1036,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                 } else if result.starts_with(SKIPPED) {
                     app.forget(id);
                 } else {
+                    app.forget(id); // the next click tries again
                     app.play(FAILED);
                 }
                 if let Some(shot) = app.log.iter_mut().find(|shot| shot.id == id) {
@@ -971,7 +1048,8 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             _ => {}
         }
         while let Ok(key) = GlobalHotKeyEvent::receiver().try_recv() {
-            if key.state == HotKeyState::Pressed {
+            // Esc pressed twice in a hurry: the second one must not bring the window back over the fight.
+            if key.state == HotKeyState::Pressed && (key.id != escape.id() || app.window.is_visible()) {
                 app.flip();
             }
         }

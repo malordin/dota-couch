@@ -1,5 +1,5 @@
 from pathlib import Path
-import bz2, json, logging, math, os, re, shutil, subprocess, threading, time
+import bz2, gzip, json, logging, math, os, re, shutil, subprocess, threading, time
 from concurrent.futures import ThreadPoolExecutor
 import httpx, zstandard
 from starlette.responses import JSONResponse, FileResponse
@@ -66,6 +66,36 @@ def download(mid, url):
     finally:
         tmp.unlink(missing_ok=True)
         dem.unlink(missing_ok=True)
+
+
+def open_timeline(path):
+    """The text read out of a replay, packed or (from before it was) plain."""
+    with path.open("rb") as f:
+        packed = f.read(2) == b"\x1f\x8b"
+    return gzip.open(path, "rt") if packed else path.open()
+
+
+def pack_timeline(source, path):
+    """Stores it packed: tens of megabytes of numbers per match shrink several times, and nothing was deleting them."""
+    part = path.with_name(path.name + ".gz-part")
+    try:
+        with source.open("rb") as raw, gzip.open(part, "wb", compresslevel=5) as out:
+            shutil.copyfileobj(raw, out)
+        os.utime(part, (source.stat().st_atime, source.stat().st_mtime))
+        part.replace(path)
+    finally:
+        part.unlink(missing_ok=True)
+
+
+def pack_old_timelines():
+    for path in DATA.glob("*-[0-9].txt"):
+        try:
+            with path.open("rb") as f:
+                packed = f.read(2) == b"\x1f\x8b"
+            if not packed:
+                pack_timeline(path, path)
+        except OSError:
+            logging.getLogger("coach").warning("Не сжал %s", path.name, exc_info=True)
 
 
 def store(path, x):
@@ -200,14 +230,38 @@ def summary(m, idx):
     )
 
 
+parsed = {}  # file -> (mtime, what is in it): the game asks several times a second
+refreshing = {}  # file -> when its refresh was last started
+
+
+def fetch_opendota(file, path):
+    data = httpx.get("https://api.opendota.com/api/" + path, timeout=16).raise_for_status().json()
+    store(file, data)
+    time.sleep(1.1)  # the free API allows 60 calls a minute
+
+
+def refresh_opendota(file, path):
+    try:
+        fetch_opendota(file, path)
+    except Exception:
+        logging.getLogger("coach").warning("OpenDota не обновил %s, беру старое", file.name, exc_info=True)
+
+
 def opendota(name, path, days):
-    """A public OpenDota answer kept on disk for a while."""
+    """A public OpenDota answer kept on disk for a while. The callers share it and must not change it.
+
+    Only a missing answer is waited for: an outdated one is returned at once and refreshed aside,
+    so that OpenDota being slow or down never stops the game being followed."""
     file = DATA / name
-    if not file.exists() or time.time() - file.stat().st_mtime > days * 86400:
-        data = httpx.get("https://api.opendota.com/api/" + path, timeout=16).raise_for_status().json()
-        store(file, data)
-        time.sleep(1.1)  # the free API allows 60 calls a minute
-    return json.loads(file.read_text())
+    if not file.exists():
+        fetch_opendota(file, path)
+    elif time.time() - file.stat().st_mtime > days * 86400 and time.time() - refreshing.get(file, 0) > 600:
+        refreshing[file] = time.time()
+        threading.Thread(target=refresh_opendota, args=(file, path), daemon=True).start()
+    stamp = file.stat().st_mtime_ns
+    if parsed.get(file, (None,))[0] != stamp:
+        parsed[file] = stamp, json.loads(file.read_text())
+    return parsed[file][1]
 
 
 def odd_items(bought, shop, popularity):
@@ -312,6 +366,10 @@ def refresh(key, load):
     finally:
         if dest.exists():  # the match may have been deleted meanwhile
             store(dest, new)  # the match data is useful even if the item statistics didn't load
+    if new["parsed"] and not (DATA / (key + ".txt")).exists():
+        import coach  # it imports this module
+
+        coach.parsed_now(old["id"])
     return True
 
 
@@ -370,8 +428,9 @@ def prepare(mid, player, load):
     dest = DATA / (key + ".report")
     if dest.exists() and path.exists():
         return key
-    report = summary(m, idx)
-    store(dest, report)  # builds() is left to the background thread, an import shouldn't wait for it
+    # A retry of the download must not undo what was added to the report since: the model would be paid again.
+    if not (dest.exists() and json.loads(dest.read_text()).get("parsed")):
+        store(dest, summary(m, idx))  # builds() is left to the background thread, an import shouldn't wait for it
     dem = DATA / f"{mid}.dem"
     if not dem.exists():
         url = m.get("replay_url")
@@ -400,7 +459,7 @@ def prepare(mid, player, load):
                 timeout=240,
                 check=True,
             )
-        tmp.replace(path)
+        pack_timeline(tmp, path)
         build_scene(mid)
         # Keep the latest 20 raw downloads. Parsed timelines remain available.
         for old in sorted(
@@ -587,7 +646,7 @@ def window(key, start, end):
     rows = []
     events = []
     orders = []
-    with (DATA / (key + ".txt")).open() as f:
+    with open_timeline(DATA / (key + ".txt")) as f:
         for line in f:
             ms = int(line.split(" ", 2)[1])
             if not start * 1000 <= ms <= end * 1000:
@@ -815,7 +874,11 @@ def api(path, params):
         return json.loads((DATA / (key + ".report")).read_text())
     if path == "window":
         # The report is there minutes before the replay is downloaded and read: the page waits.
-        if re.fullmatch(r"\d{1,12}-[0-9]", key) and not (DATA / (key + ".txt")).exists():
+        if not (DATA / (key + ".txt")).exists():
+            import coach  # it imports this module
+
+            if coach.pending.get(key.split("-")[0], {}).get("done") == "summary":
+                raise ValueError("Повтора по этой катке нет: Valve его не отдала")
             return dict(pending=True)
         return window(key, float(params["start"]), float(params["end"]))
     raise ValueError("Unknown request")
@@ -825,6 +888,7 @@ def routes(app, load):
     # Matches imported before the scene file existed. Same single worker as imports, so one Java at a time.
     for dem in DATA.glob("*.dem"):
         pool.submit(build_scene, dem.stem)
+    pool.submit(pack_old_timelines)
     threading.Thread(target=maintain, args=(load,), daemon=True).start()
 
     async def index(req):

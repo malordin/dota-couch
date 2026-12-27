@@ -282,6 +282,8 @@ export type LiveState = {
   /** What the window over the game last let the coach see. */
   /** Heroes are being picked. */
   picking?: boolean;
+  /** The enemies and how many seconds ago their items were last seen, null for never. */
+  gear?: { hero: string; ago: number | null }[];
   /** Screenshots the Windows program sent by itself, the newest last, with what became of each. */
   shots?: { id: number; kind: string; state: "reading" | "ok" | "no" | "same"; text: string }[];
   /** The server has the Windows program to download. */
@@ -336,6 +338,8 @@ export async function request<T>(path: string, post = false, body?: unknown): Pr
         }
       : {},
   );
+  // The sign-in has run out: without this every screen goes on showing what it had.
+  if (response.status === 401) location.assign("/");
   if (!response.ok) {
     const x = await response.json().catch(() => ({}));
     throw new Error(x.error || "Сервер недоступен. Код " + response.status);

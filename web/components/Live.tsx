@@ -156,6 +156,20 @@ function Waiting({ label }: { label: string }) {
 
 const MARKS = { ok: ["✓", "text-good"], no: ["✕", "text-bad"], same: ["↺", "text-dim"], reading: ["", "text-dim"] };
 
+/** How fresh the look at each enemy's items is: an old or missing one is worth a click before buying. */
+function EnemyGear({ list }: { list: NonNullable<LiveState["gear"]> }) {
+  return (
+    <p id="gear" className="flex flex-wrap gap-1.5 text-[12px]" aria-label="Свежесть закупа врагов">
+      <span className="text-dim">Закуп врагов:</span>
+      {list.map((e) => (
+        <span key={e.hero} className={"rounded-full bg-raised px-2 " + (e.ago === null ? "text-bad" : e.ago > 420 ? "text-dim" : "text-good")}>
+          {e.hero} {e.ago === null ? "не смотрел" : e.ago < 60 ? "только что" : Math.floor(e.ago / 60) + " мин"}
+        </span>
+      ))}
+    </p>
+  );
+}
+
 /** The screenshots that went to the coach: each one is here the moment it is taken, then with what was read. */
 function Shots({ list }: { list: NonNullable<LiveState["shots"]> }) {
   const reading = list.filter((s) => s.state === "reading").length;
@@ -439,6 +453,9 @@ export default function Live({
   const sending = useRef(false);
   const seen = useRef("");
   const asked = useRef(0);
+  const polling = useRef(0);
+  const failed = useRef(0);
+  const [lost, setLost] = useState(false);
 
   const say = (words: string) => speechSynthesis.speak(Object.assign(new SpeechSynthesisUtterance(words), { lang: "ru-RU" }));
 
@@ -472,7 +489,19 @@ export default function Live({
   }, []);
   useEffect(() => {
     // With the voice on the player is in the game and the tab is out of sight: keep asking.
-    const timer = setInterval(() => (voice || !document.hidden) && refresh().catch(() => {}), active ? 1000 : 3000);
+    const timer = setInterval(() => {
+      // One at a time: on a slow link a new request every second would throw away every reply.
+      // A request stuck for good is given up on after ten seconds.
+      if (!(voice || !document.hidden) || Date.now() - polling.current < 10_000) return;
+      polling.current = Date.now();
+      refresh()
+        .then(() => {
+          failed.current = 0;
+          setLost(false);
+        })
+        .catch(() => ++failed.current >= 3 && setLost(true))
+        .finally(() => (polling.current = 0));
+    }, active ? 1000 : 3000);
     return () => clearInterval(timer);
   }, [voice, active]);
 
@@ -535,7 +564,7 @@ export default function Live({
 
   const reviewHero = history.find((h) => h.key && h.key === state?.report)?.hero;
   const game = state?.game;
-  const online = Boolean(game && state!.age! < 45);
+  const online = !lost && Boolean(game && state!.age! < 45);
   const busy = Boolean(flight || state?.busy);
   const stageLabel = (stage: string) =>
     stage === "look" ? "Читаю скрин" : stage === "tool" ? "Проверяю героев и предметы" : "Думаю";
@@ -567,8 +596,13 @@ export default function Live({
           )}
         </p>
       )}
+      {online && Boolean(state?.gear?.length) && <EnemyGear list={state!.gear!} />}
       {Boolean(state?.shots?.length) && <Shots list={state!.shots!} />}
-      {(error || state?.problem) && <p className="rounded-xl bg-bad/15 p-3 text-[14px] text-bad">{error || state?.problem}</p>}
+      {(lost || error || state?.problem) && (
+        <p className="rounded-xl bg-bad/15 p-3 text-[14px] text-bad">
+          {lost ? "Нет связи с тренером, всё ниже старое" : error || state?.problem}
+        </p>
+      )}
       <div aria-live="polite" className="grid gap-3">
         {!flight && state?.asking && (
           <div id="asking" className="grid gap-2">
@@ -645,6 +679,10 @@ export default function Live({
 
   // Only the Windows program has this: the page asks it to open its settings.
   const program = typeof window === "undefined" ? undefined : (window as { ipc?: { postMessage(m: string): void } }).ipc;
+  // And tells it that it has loaded: without this word the program loads the page again the next time it is shown.
+  useEffect(() => {
+    if (compact) program?.postMessage("up");
+  }, []);
 
   if (compact)
     return (
@@ -765,7 +803,7 @@ export default function Live({
           )}
 
           <details id="setup" open={Boolean(state && !game && !history.length)}>
-            <summary className="font-semibold text-dim">Настройка: Dota, окно поверх игры, скрин клавишей</summary>
+            <summary className="font-semibold text-dim">Настройка: Dota и окно поверх игры</summary>
             <div className="mt-3 grid gap-3">
           {state?.overlay && (
             <details id="overlay-help" className="card p-4">
@@ -794,30 +832,6 @@ export default function Live({
               </p>
             </details>
           )}
-
-          <details id="hotkey" className="card p-4">
-            <summary className="font-semibold">Скрин одной клавишей</summary>
-            <ol className="mt-3 grid list-decimal gap-2 pl-5 text-[14px]">
-              <li>
-                Поставь бесплатную программу ShareX на компьютер с игрой и{" "}
-                <a id="sharex" className="time" href="/live/sharex" download>
-                  скачай настройку
-                </a>
-                . Открой файл двойным щелчком и подтверди.
-              </li>
-              <li>
-                В ShareX открой «Hotkey settings», добавь клавишу (например F8) с задачей «Capture entire screen».
-              </li>
-              <li>
-                В настройках этой клавиши (шестерёнка) оставь после снимка только «Upload image to host», а получателем
-                выбери Custom image uploader «Dota Coach».
-              </li>
-              <li>В игре держи Tab или кликни на врага и жми клавишу. Ответ появится здесь.</li>
-            </ol>
-            <p className="mt-2 text-[13px] text-dim">
-              Если приходит чёрный кадр, включи в настройках Dota режим «окно без рамки».
-            </p>
-          </details>
 
           <details className="card p-4">
             <summary className="font-semibold">Как подключить Dota</summary>

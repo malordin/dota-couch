@@ -1,6 +1,7 @@
-from functools import lru_cache
+import functools
 import httpx
 import uvicorn
+from starlette.concurrency import run_in_threadpool
 from starlette.responses import PlainTextResponse
 from mcp.server.fastmcp import FastMCP
 from mcp.server.transport_security import TransportSecuritySettings
@@ -41,6 +42,26 @@ server = FastMCP(
 )
 
 
+def threaded(register):
+    """FastMCP calls a plain function right on the event loop: a slow tool would stop the game being followed."""
+
+    def tool(*options, **more):
+        def add(fn):
+            @functools.wraps(fn)  # keeps the signature and the description the model sees
+            async def run(*args, **kwargs):
+                return await run_in_threadpool(fn, *args, **kwargs)
+
+            register(*options, **more)(run)
+            return fn
+
+        return add
+
+    return tool
+
+
+server.tool = threaded(server.tool)
+
+
 def fetch(path, method="GET"):
     r = httpx.request(method, "https://api.opendota.com/api/" + path, timeout=16)
     if r.status_code == 429:
@@ -49,10 +70,10 @@ def fetch(path, method="GET"):
     return r.json()
 
 
-@lru_cache(maxsize=1)
 def constants():
-    heroes = fetch("constants/heroes")
-    items = fetch("constants/items")
+    # Kept a week, not until the restart: a new hero or item must not break the import.
+    heroes = replay.opendota("heroes.json", "constants/heroes", 7)
+    items = replay.opendota("shop.json", "constants/items", 7)
     return (
         {v["id"]: v for v in heroes.values()},
         {v["id"]: k for k, v in items.items()},
@@ -239,8 +260,8 @@ async def local_only(req, call_next):
     except Exception:
         log.exception("%s %s?%s упал", req.method, req.url.path, req.url.query)
         raise
-    # The page asks for news every second: only its failures are worth a line.
-    if (req.method, req.url.path, response.status_code) == ("GET", "/live/chat", 200):
+    # The page asks for news every second and the program every two: only their failures are worth a line.
+    if response.status_code == 200 and (req.method, req.url.path) in (("GET", "/live/chat"), ("POST", "/live/card")):
         log_line = log.debug if time.monotonic() - started > 1 else None
     else:
         log_line = log.info

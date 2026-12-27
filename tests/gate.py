@@ -157,12 +157,12 @@ async def main():
             if (which == "u1" and tok == "tok-u1") or (which == "u2" and tok == "tok-u2"):
                 return httpx.Response(200, text=f"gsi:{which}")
             return httpx.Response(403)
-        if request.url.path == "/live/shot":
+        if request.url.path in ("/live/shot", "/live/log", "/live/update"):
             tok = request.headers.get("x-token")
             if request.headers.get("x-coach") == "1" and (
                 (which == "u1" and tok == "tok-u1") or (which == "u2" and tok == "tok-u2")
             ):
-                return httpx.Response(200, json={"who": which})
+                return httpx.Response(200, json={"who": which, "path": request.url.path})
             return httpx.Response(403)
         if request.url.path == "/stream":
             return httpx.Response(
@@ -348,9 +348,11 @@ async def main():
             assert r.status_code == 413
 
             r = await c.post("/live/shot", headers={"Content-Type": "image/png", "x-coach": "1", "x-token": "tok-u2"}, content=b"img")
-            assert r.status_code == 200 and r.json() == {"who": "u2"}
+            assert r.status_code == 200 and r.json()["who"] == "u2"
+            calls.clear()
             r = await c.post("/live/shot", headers={"Content-Type": "image/png", "x-coach": "1", "x-token": "wrong"}, content=b"img")
             assert r.status_code == 403
+            assert not any(x[2] == "/live/shot" or x[5] for x in calls), "a stranger's picture is not even read"
             r = await c.post("/live/log", headers={"x-coach": "1", "x-token": "tok-u2"}, content=b"line")
             assert r.status_code == 200 and r.json()["path"] == "/live/log", "the program's log needs no session"
             r = await c.post("/live/update", headers={"x-coach": "1", "x-token": "tok-u2"}, content=b"build")

@@ -7,7 +7,7 @@ import habits
 from replay import HARD
 
 NEAR = habits.NEAR
-TP_BUTTONS = ("TownPortalScroll", "TravelBoots", "TravelBoots_2")
+TP_BUTTONS = ("TeleportScroll", "TravelBoots", "TravelBoots_2")
 
 LANES = (
     ("_top", "топ", "верхние"),

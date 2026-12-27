@@ -35,7 +35,7 @@ from mistakes_detectors import (
     _tp_status,
     _ult_display,
 )
-from replay import DATA, HARD, frame, store
+from replay import DATA, HARD, frame, open_timeline, store
 
 CACHE_VER = 5
 
@@ -354,7 +354,7 @@ def _read_replay_frames(txt_path, idx, wanted):
     seen = {}
     if not wanted:
         return seen
-    with txt_path.open() as f:
+    with open_timeline(txt_path) as f:
         for line in f:
             if not line.startswith("T "):
                 continue

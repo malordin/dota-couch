@@ -156,7 +156,7 @@ def earlier(key):
 
 
 def context(key):
-    stats = pack(key)
+    stats = pack(key, with_episodes=False)
     stats.pop("episodes", None)  # the agent fetches replay windows itself
     review = DATA / (key + ".ai")
     text = json.loads(review.read_text()).get("text", "") if review.exists() else ""
@@ -441,10 +441,9 @@ async def delete(req):
     if reviewing or key in running or any(str(m) == mid and not t.done() for (m, _), t in list(replay.jobs.items())):
         return JSONResponse({"error": "Матч ещё обрабатывается, удали чуть позже"}, 409)
     await run_in_threadpool(replay.remove, key)
-    # A download still being retried would bring it back.
-    item = coach.pending.get(mid)
-    if item is not None and not item.get("done"):
-        item["done"] = "deleted"
+    # A download still being retried, or the next look at Steam, would bring it back.
+    if not any(DATA.glob(mid + "-*.report")):
+        coach.pending[mid] = {"retry": 0, "tries": 0, **coach.pending.get(mid, {}), "done": "deleted"}
         store(coach.STATE, coach.pending)
     return JSONResponse({})
 

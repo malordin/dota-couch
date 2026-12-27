@@ -47,6 +47,7 @@ const NAMES: Record<string, string> = {
   MagicWand: "Magic Wand",
   item_shivas_guard: "Шива",
   item_tpscroll: "Телепорт",
+  TeleportScroll: "Телепорт",
   item_blink: "Блинк",
   Shivas_Guard: "Шива",
   BlinkDagger: "Блинк",
@@ -480,6 +481,7 @@ export function buttonIcon(D: Report, button: string): string[] {
   let a = button.replace(/([a-z])([A-Z])/g, "$1_$2").toLowerCase();
   const unit = D.players[D.player].unit.slice(14);
   if (a === "blink_dagger") a = "blink";
+  if (a === "teleport_scroll") a = "tpscroll";
   const base = "https://cdn.cloudflare.steamstatic.com/apps/dota2/images/dota_react/";
   if (a.startsWith(unit + "_")) return [base + "abilities/" + encodeURIComponent(a) + ".png"];
   // Replay class names don't always match item keys: PlateMail is "platemail" on the CDN.

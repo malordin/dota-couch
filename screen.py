@@ -1,6 +1,6 @@
 """The Windows program kept over the game: its download, and the screenshots it sends by itself."""
 
-import asyncio, functools, hashlib, hmac, io, logging, re, time
+import asyncio, functools, hashlib, hmac, io, logging, re, secrets, time
 from pathlib import Path
 
 from PIL import Image
@@ -10,8 +10,8 @@ from starlette.responses import Response
 import chat
 import dota
 import panel
-from gsi import JOURNAL, active_match, base_url, current, journal, sides, token
-from replay import store
+from gsi import JOURNAL, active_match, base_url, current, journal, sides, threat, token
+from replay import DATA, store
 
 
 log = logging.getLogger("coach")
@@ -123,6 +123,8 @@ def remember(kind, text, match=None, slot=None):
                 if other.get("slot") == slot:
                     del other["slot"]
             held = slot
+        before = seen.get(hero["name"], {}).get("items", "")
+        threat(hero["name"], hero["localized_name"], gear.split(", "), before.split(", "))
         seen[hero["name"]] = {"clock": clock, "hero": hero["localized_name"], "items": gear, **({"slot": held} if held else {})}
         who, words = hero["localized_name"], f"{hero['localized_name']}: {gear}"
     store(JOURNAL, journal)
@@ -203,7 +205,9 @@ async def read_one(shot, picture, match, resets):
 
 
 def again(sent_as, slot=None):
-    """The program saw the same thing as before and sent nothing: say which one, so that it doesn't look lost."""
+    """The program saw the same thing as before and sent nothing: say which one, so that it doesn't look lost.
+
+    True when nothing of it is kept here (the reading failed, "new match" was pressed, a restart): send it again."""
     first = next((x for x in quiet["shots"] if sent_as and x["sent_as"] == sent_as and x["state"] != "same"), None)
     ago = f", {int(time.time() - first['at'])} с назад" if first else ""
     known = at_slot(slot)
@@ -216,11 +220,12 @@ def again(sent_as, slot=None):
     elif first and not first["who"]:
         words = first["text"]
     else:
-        words = f"{first['who'] if first else 'Это'}: уже записано{ago}"
+        words = f"{first['who']}: уже записано{ago}" if first else "Этого у тренера нет, кликни ещё раз"
     last = quiet["shots"][-1] if quiet["shots"] else None
     if last and last["state"] == "same" and last["sent_as"] == sent_as:
         quiet["shots"].pop()  # the same portrait clicked over and over is one line
     listed({"id": time.time_ns() // 1000, "kind": "same", "state": "same", "text": words, "who": "", "sent_as": sent_as, "at": time.time()})
+    return first is None or first["state"] == "no"
 
 
 def from_program(req):
@@ -235,13 +240,28 @@ def build(program):
     return hashlib.sha256(program).hexdigest()[:16]
 
 
+def update_key():
+    """What updates are signed with. It goes into the downloaded program and never into a request."""
+    file = DATA / "update-key"
+    if not file.exists():
+        file.write_text(secrets.token_hex(32))
+        file.chmod(0o600)
+    return file.read_text().strip()
+
+
 def packed(program):
     """The program with its settings inside: one file, nothing to unpack."""
-    settings = f"url={base_url()}\ntoken={token()}\nbuild={build(program)}\n".encode()
+    key = update_key()
+    settings = f"url={base_url()}\ntoken={token()}\nkey={key}\nbuild={build(program)}\n".encode()
+    body = program + settings + len(settings).to_bytes(4, "little") + MARK
     return Response(
-        program + settings + len(settings).to_bytes(4, "little") + MARK,
+        body,
         media_type="application/octet-stream",
-        headers={"Content-Disposition": 'attachment; filename="DotaCoach.exe"', "Cache-Control": "no-store"},
+        headers={
+            "Content-Disposition": 'attachment; filename="DotaCoach.exe"',
+            "Cache-Control": "no-store",
+            "X-Signature": hmac.new(key.encode(), body, hashlib.sha256).hexdigest(),
+        },
     )
 
 

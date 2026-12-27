@@ -1,9 +1,9 @@
-"""Screenshots from the hotkey and advice after a death. Run in the app image:
+"""Screenshots from the window over the game, its cards and the advice after a death. Run in the app image:
 
 docker run --rm -e HOST_IP=127.0.0.1 -e HOST_PORT=8765 -v ./tests:/app/tests:ro <image> python -B tests/shot.py
 """
 
-import asyncio, io, json, os, sys, time
+import asyncio, hashlib, hmac, io, json, os, sys, time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -35,18 +35,22 @@ def png(width, height):
     return out.getvalue()
 
 
+async def fake_read(kind, picture, slot=None):
+    return "ГЕРОЙ: ?"
+
+
 async def main():
-    live.waiting.update(frames=[("jpg", b"1"), ("jpg", b"2")], death=time.time(), at=0)
+    live.waiting.update(death=time.time())
     await live.speak_up()
-    assert len(asked) == 1 and asked[0][2:] == (2, True), "two screenshots and a death are one question"
+    assert len(asked) == 1 and asked[0][2:] == (0, True), "a death is asked about once"
     assert "КУПИТЬ" in asked[0][1] and "КУПИТЬ" not in asked[0][0], "the instruction is not shown in the chat"
-    live.waiting.update(death=time.time() - 100, at=0)
+    live.waiting.update(death=time.time() - 100)
     await live.speak_up()
     assert len(asked) == 1, "an old death is forgotten"
-    live.waiting.update(death=time.time(), at=0)
+    live.waiting.update(death=time.time())
     await live.speak_up()
     assert asked[1][2] == 0 and live.unasked["problem"] == "нет связи", "a failure is kept for the page"
-    assert not live.unasked["asking"] and not live.waiting["frames"]
+    assert not live.unasked["asking"] and not live.waiting["death"]
 
     # An unprompted answer is visible while it is written, and the player can stop it.
     async def slow(key, question, message, queue, **kw):
@@ -58,7 +62,7 @@ async def main():
             queue.put_nowait(None)
 
     chat.answer = slow
-    live.waiting.update(death=time.time(), at=0)
+    live.waiting.update(death=time.time())
     speaking = asyncio.create_task(live.speak_up())
     await asyncio.sleep(0.2)
     assert live.unasked["asking"] and live.unasked["draft"] == "КУПИТЬ: " and live.busy()
@@ -85,36 +89,32 @@ async def main():
     tok = gsi.token()
     mini_app = Starlette(routes=[
         Route("/live/shot", live.shot, methods=["POST"]),
-        Route("/live/sharex", live.sharex),
         Route("/live/config", live.config),
     ])
-    chat.ready = lambda: True
+    real_read, live.read, chat.ready = live.read, fake_read, lambda: True
     live.wake = lambda: None
     sample = png(16, 16)
     async with httpx.AsyncClient(transport=httpx.ASGITransport(app=mini_app), base_url="http://test") as client:
-        r = await client.post("/live/shot", headers={"x-coach": "1"}, content=sample)
+        r = await client.post("/live/shot?kind=hero", headers={"x-coach": "1"}, content=sample)
         assert r.status_code == 403, "missing x-token must be refused"
         r = await client.post("/live/shot", headers={"x-coach": "1", "x-token": "wrong"}, content=b"not-a-picture")
         assert r.status_code == 403, "wrong x-token must be refused before reading body"
         r = await client.post("/live/shot", headers={"x-token": tok}, content=sample)
         assert r.status_code == 403, "missing x-coach must be refused"
-        r = await client.post("/live/shot", headers={"x-coach": "1", "x-token": tok}, content=sample)
+        r = await client.post("/live/shot?kind=hero&test=1", headers={"x-coach": "1", "x-token": tok}, content=sample)
         assert r.status_code == 200, f"valid shot failed: {r.status_code} {r.text}"
+        r = await client.post("/live/shot", headers={"x-coach": "1", "x-token": tok}, content=sample)
+        assert r.status_code == 400, "a picture without a kind has no use any more"
 
         os.environ.pop("PUBLIC_URL", None)
-        sxcu = (await client.get("/live/sharex")).json()
-        assert sxcu["Headers"] == {"x-coach": "1", "x-token": tok}, sxcu
-        assert sxcu["RequestURL"] == f"http://{os.environ['HOST_IP']}:{os.environ['HOST_PORT']}/live/shot", sxcu
         cfg = (await client.get("/live/config")).text
         assert f"http://{os.environ['HOST_IP']}:{os.environ['HOST_PORT']}/gsi" in cfg, cfg
 
         os.environ["PUBLIC_URL"] = "https://dota.example.org/"
-        sxcu = (await client.get("/live/sharex")).json()
-        assert sxcu["RequestURL"] == "https://dota.example.org/live/shot", sxcu
-        assert sxcu["URL"] == "https://dota.example.org", sxcu
         cfg = (await client.get("/live/config")).text
         assert '"https://dota.example.org/gsi"' in cfg, cfg
         os.environ.pop("PUBLIC_URL", None)
+    live.read = real_read
 
 
 chat.answer = answer
@@ -124,9 +124,6 @@ try:
     raise AssertionError("junk must be refused")
 except OSError:
     pass
-for _ in range(8):
-    live.keep(b"x")
-assert len(list(live.SHOTS.glob("*.jpg"))) == 6, "only the last frames are kept"
 asyncio.run(main())
 
 # The download is the program with the settings after it, the way overlay/src/main.rs reads them.
@@ -137,7 +134,9 @@ file = asyncio.run(screen.overlay(None)).body
 assert file.startswith(b"MZ program") and file.endswith(b"DOTACOACH1")
 size = int.from_bytes(file[-14:-10], "little")
 build = screen.build(b"MZ program")
-assert file[-14 - size:-14] == f"url=http://127.0.0.1:8765\ntoken=secret-of-this-server\nbuild={build}\n".encode()
+key = screen.update_key()
+assert len(key) == 64 and screen.update_key() == key, "one key for good"
+assert file[-14 - size:-14] == f"url=http://127.0.0.1:8765\ntoken=secret-of-this-server\nkey={key}\nbuild={build}\n".encode()
 
 
 # The program gets a newer one only when it is not the newest, and only with the token.
@@ -149,6 +148,7 @@ async def check_update():
         assert (await c.post("/live/update", content=build, headers=headers)).status_code == 204
         r = await c.post("/live/update", content="0123456789abcdef", headers=headers)
         assert r.status_code == 200 and r.content == file
+        assert r.headers["x-signature"] == hmac.new(key.encode(), file, hashlib.sha256).hexdigest()
 
 
 asyncio.run(check_update())
@@ -259,6 +259,7 @@ async def check_slots():
     assert screen.quiet["shots"][-1]["text"].startswith("Morphling: уже записано"), screen.quiet["shots"][-1]
     screen.again("7", -5)
     assert screen.quiet["shots"][-1]["text"] == "Этого героя не видно: на панели остался Morphling"
+    assert not screen.again("7", -3) and screen.again("8", -3), "a picture that is not here is asked for again"
     assert screen.slot_of("-5") == -5 and screen.slot_of("x") is None and screen.slot_of(None) is None
 
 
@@ -304,3 +305,37 @@ async def check_client_log():
 
 asyncio.run(check_client_log())
 print("OK: shot")
+
+
+# The program shows a few lines over the game: a warning about an enemy's item, then the advice after a death.
+def check_cards():
+    dota.heroes = lambda: {
+        "10": {"name": "npc_dota_hero_morphling", "localized_name": "Morphling"},
+        "35": {"name": "npc_dota_hero_sniper", "localized_name": "Sniper"},
+    }
+    gsi.journal.update(match="9", seen=time.time(), side="dire", gear={}, events=[], news=None,
+                       heroes={"npc_dota_hero_morphling": 2, "npc_dota_hero_sniper": 3})
+    state = {"match": "9", "clock": 2000, "alive": True, "gold": 5000, "buyback_cost": 2000, "hero": "npc_dota_hero_sniper"}
+    gsi.game.update(state=state, received=time.time(), phase="")
+    chat.reset(live.KEY)
+    assert live.card_now() == {}, live.card_now()
+    assert [x["ago"] for x in live.enemy_gear()] == [None], "one enemy, never looked at"
+    screen.remember("hero", "ГЕРОЙ: Morphling\nПРЕДМЕТЫ: Manta Style, Black King Bar")
+    card = live.card_now()
+    assert card["text"].startswith("У Morphling Black King Bar:") and card["seconds"] == 8, card
+    assert live.enemy_gear() == [{"hero": "Morphling", "ago": 0}]
+    gsi.journal["news"]["at"] -= 60
+    screen.remember("hero", "ГЕРОЙ: Morphling\nПРЕДМЕТЫ: Black King Bar")
+    assert live.card_now() == {}, "the same item is not news twice"
+    state["gold"] = 500
+    assert "не хватает 1500" in live.card_now()["text"]
+    state["buyback_cooldown"] = 100
+    assert live.card_now() == {}
+    chat.store(chat.DATA / (live.KEY + ".chat"), [{"role": "coach", "text": "КУПИТЬ: Manta", "at": int(time.time()), "auto": True}])
+    assert live.card_now()["text"] == "КУПИТЬ: Manta" and live.card_now()["seconds"] == 14
+    gsi.game.clear()
+    assert live.card_now() == {} and live.enemy_gear() == [], "no game, nothing over the screen"
+
+
+check_cards()
+print("OK: cards")

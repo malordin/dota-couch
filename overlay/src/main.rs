@@ -30,6 +30,31 @@ fn settings(file: &[u8]) -> Option<HashMap<String, String>> {
     )
 }
 
+/// Whether the server signed this download with the key it put into the copy the player first got. The program
+/// updates itself over plain HTTP at home: without this anyone posing as the server could hand it their own.
+fn signed(key: &str, program: &[u8], signature: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    // HMAC-SHA256 as RFC 2104 has it. A key longer than a block would have to be hashed first: ours is 64 bytes.
+    let mut block = [0u8; 64];
+    let Some(start) = block.get_mut(..key.len()) else { return false };
+    start.copy_from_slice(key.as_bytes());
+    let inner = Sha256::new().chain_update(block.map(|byte| byte ^ 0x36)).chain_update(program).finalize();
+    let outer = Sha256::new().chain_update(block.map(|byte| byte ^ 0x5c)).chain_update(inner).finalize();
+    let expected: String = outer.iter().map(|byte| format!("{byte:02x}")).collect();
+    expected == signature
+}
+
+/// The address of the coach as the window can open it: "192.168.0.5:8765" typed by hand has no scheme, and
+/// with such an address the window would not even start.
+fn address(given: &str) -> String {
+    let given = given.trim().trim_end_matches('/');
+    if given.is_empty() || given.contains("://") {
+        given.into()
+    } else {
+        format!("http://{given}")
+    }
+}
+
 /// Where the replaced program waits to be deleted: next to the new one.
 fn old(exe: &Path) -> PathBuf {
     exe.with_extension("exe.old")
@@ -266,6 +291,23 @@ mod tests {
         assert_eq!(found["token"], "abc");
         assert!(settings(b"MZ the program itself").is_none());
         assert!(settings(b"\xff\xff\xff\xffDOTACOACH1").is_none());
+    }
+
+    #[test]
+    fn only_a_signed_download_is_taken() {
+        let signature = "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8";
+        let program = b"The quick brown fox jumps over the lazy dog";
+        assert!(signed("key", program, signature));
+        assert!(!signed("key", b"something else", signature));
+        assert!(!signed("another key", program, signature));
+        assert!(!signed("key", program, ""));
+    }
+
+    #[test]
+    fn a_typed_address_gets_a_scheme() {
+        assert_eq!(address(" 192.168.0.5:8765/ "), "http://192.168.0.5:8765");
+        assert_eq!(address("https://coach.example"), "https://coach.example");
+        assert_eq!(address(""), "");
     }
 
     #[test]

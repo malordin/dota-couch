@@ -8,7 +8,7 @@ from starlette.routing import Route
 
 import coach
 import dota
-from replay import DATA, HARD, frame, store
+from replay import DATA, HARD, frame, open_timeline, store
 
 # Buttons that keep a hero alive: replay class name -> (item name in the live game, name to show).
 SAVES = {
@@ -36,7 +36,7 @@ def deaths(key):
     times = [int(t) for t, _ in report["players"][idx]["dead"]]
     wanted = {t - n for t in times for n in range(7)}
     seen = {}
-    with (DATA / (key + ".txt")).open() as f:
+    with open_timeline(DATA / (key + ".txt")) as f:
         for line in f:
             if not line.startswith("T "):
                 continue
@@ -165,7 +165,9 @@ def update():
             matches[key] = found
         if len(matches) == GAMES:
             break
-    store(FILE, dict(games=len(matches), list=count(matches)))
+    found = dict(games=len(matches), list=count(matches))
+    if found != current():  # every write throws away the cached mistakes of all matches
+        store(FILE, found)
 
 
 def current():
@@ -218,7 +220,7 @@ def alone(key):
     wanted = {t - n for ts in by_slot.values() for t in ts for n in range(9)}
     seen = {}
     if wanted:
-        with txt.open() as f:
+        with open_timeline(txt) as f:
             for line in f:
                 if not line.startswith("T "):
                     continue

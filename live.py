@@ -1,4 +1,4 @@
-"""The conversation with the coach during a match: questions from the page, hotkey screenshots, the question after a death."""
+"""The conversation with the coach during a match: questions from the page, screenshots of the window over the game, the question after a death."""
 
 import asyncio, base64, hmac, io, json, logging, threading, time
 from PIL import Image
@@ -27,10 +27,8 @@ log = logging.getLogger("coach")
 # A raw packet of the game is tens of kilobytes and comes every second: one in ten seconds is kept.
 traced = {"at": 0.0}
 STALE_CHAT = 3 * 3600
-# The last screenshots sent by the hotkey, as whole frames.
-SHOTS = DATA / "shots"
-# What the coach is about to be asked unprompted: frames from the hotkey, and when the player died.
-waiting = {"frames": [], "death": 0.0, "at": 0.0}
+# What the coach is about to be asked unprompted: when the player died.
+waiting = {"death": 0.0}
 unasked = {"task": None, "asking": "", "draft": "", "problem": ""}
 GUIDE = """Ты личный тренер по Dota 2 и помогаешь прямо во время драфта и матча. Отвечай по-русски, на «ты», игровым сленгом, без воды и без Markdown. Никаких ссылок, адресов сайтов и указаний на источники: в бою их читать некогда.
 
@@ -97,7 +95,6 @@ def busy():
     return bool(
         chat.running
         or unasked["asking"]
-        or waiting["frames"]
         or waiting["death"]
         or quiet["tasks"]
         or any(not task.done() for task in list(replay.jobs.values()))
@@ -128,7 +125,7 @@ async def receive(req):
     match = valid_match((data.get("map") or {}).get("matchid"))
     if match:
         if match != journal["match"]:
-            journal.update(match=match, events=[], seen=now, side="", nick="", heroes={}, picked=[], gear={}, board=None)
+            journal.update(match=match, events=[], seen=now, side="", nick="", heroes={}, picked=[], gear={}, board=None, news=None)
             quiet["shots"] = []
             recent.clear()
             store(JOURNAL, journal)
@@ -210,7 +207,8 @@ def facts():
             f"Данные из игры, получены {age} с назад (clock в секундах, score это [своя команда, враги]):\n"
             + json.dumps(shown, ensure_ascii=False)
         )
-    return "\n\n".join(filter(None, [sides(), seen_on_map(), noted(), known, story(), habits.story(), dota.catalog()]))
+    # The catalog first: it is the big part and the same from question to question, so the provider can reuse it.
+    return "\n\n".join(filter(None, [dota.catalog(), sides(), seen_on_map(), noted(), known, story(), habits.story()]))
 
 
 async def look(images):
@@ -253,6 +251,38 @@ def report():
     return next((f.stem for f in found if listed(f.stem)), None)
 
 
+def enemy_gear():
+    """How old the last look at each enemy's items is: what the player should click before buying."""
+    state, age = current()
+    own = {"radiant": 2, "dire": 3}.get(journal.get("side"))
+    if not state or age >= 45 or not own:
+        return []
+    seen = journal.get("gear") or {}
+    names = {x["name"]: x["localized_name"] for x in dota.heroes().values()}
+    return [
+        {"hero": names.get(unit, unit), "ago": max(0, int(state["clock"] - seen[unit]["clock"])) if unit in seen else None}
+        for unit, team in (journal.get("heroes") or {}).items() if team != own
+    ]
+
+
+def card_now():
+    """The few lines the program shows over the game by itself: the advice after a death, or a warning."""
+    state, age = current()
+    if not state or age >= 45:
+        return {}
+    last = next((m for m in reversed(chat.history(KEY)) if m.get("auto")), None)
+    if last and time.time() - last["at"] < 20:
+        return {"id": f"answer-{last['at']}", "text": last["text"][:600], "seconds": 14}
+    note = alert()
+    return {"id": note["id"], "text": note["text"], "seconds": 8} if note else {}
+
+
+async def card(req):
+    if not from_program(req):
+        return Response(status_code=403)
+    return JSONResponse(card_now())
+
+
 async def talk(req):
     if req.method == "GET":
         maybe_reset()
@@ -265,7 +295,8 @@ async def talk(req):
              "messages": [{k: v for k, v in m.items() if k != "seen"} for m in chat.history(KEY)],
              "game": state, "age": age, "alert": alert(),
              "asking": unasked["asking"], "draft": unasked["draft"], "problem": unasked["problem"], "report": report(),
-             "habits": habits.current()["list"], "shots": quiet["shots"], "picking": drafting(), "overlay": PROGRAM.is_file()},
+             "habits": habits.current()["list"], "shots": quiet["shots"], "picking": drafting(), "overlay": PROGRAM.is_file(),
+             "gear": enemy_gear()},
             headers={"Cache-Control": "no-store"},
         )
     if req.headers.get("x-coach") != "1":
@@ -278,7 +309,7 @@ async def talk(req):
     try:
         data = json.loads(body)
         if data.get("cancel") is True:
-            waiting.update(frames=[], death=0.0)
+            waiting.update(death=0.0)
             unasked.update(asking="", draft="")
             if KEY in chat.running:
                 chat.running[KEY].cancel()
@@ -287,11 +318,11 @@ async def talk(req):
             if KEY in chat.running:
                 return JSONResponse({"error": "Дождись ответа тренера"}, 409)
             chat.reset(KEY)
-            waiting.update(frames=[], death=0.0)
+            waiting.update(death=0.0)
             unasked.update(asking="", draft="", problem="")
             quiet["shots"] = []
             quiet["resets"] += 1
-            journal.update(gear={}, board=None)
+            journal.update(gear={}, board=None, news=None)
             store(JOURNAL, journal)
             return JSONResponse({})
         message = str(data.get("message", "")).strip()
@@ -350,31 +381,26 @@ def wake():
 
 
 async def speak_up():
-    """Asks the coach about what came in by itself, once it is free."""
-    while waiting["frames"] or waiting["death"]:
-        # A few seconds after the last press: two enemies clicked one after the other are one question.
-        while chat.running or time.time() - waiting["at"] < 2.5:
+    """Asks the coach about a death once it is free."""
+    while waiting["death"]:
+        while chat.running:
             await asyncio.sleep(1)
-        frames, died = waiting["frames"], waiting["death"]
-        waiting.update(frames=[], death=0.0)
+        died, waiting["death"] = waiting["death"], 0.0
         # Advice about a death is worthless once the player is long back in the game.
-        died = bool(died) and time.time() - died < 60
-        if not (frames or died):
+        if not died or time.time() - died >= 60:
             continue
-        question = "Я умер. Что собрать и что делать?" if died else "Что делать дальше?"
-        prompt = question
-        if died:
-            prompt += (
-                "\n\n(Это спросила программа сразу после смерти. Ответь блоками «ПРИЧИНА:» (одной фразой, почему "
-                "умер: по журналу, кто был рядом и что из спасения не нажато; если по данным не понять, так и скажи), "
-                "«КУПИТЬ:» и «СЕЙЧАС:» (что делать после возрождения), вместе до 55 слов, без «ВИЖУ». Инструменты "
-                "вызывай, только если без проверки нельзя.)"
-            )
-        unasked.update(asking="Смотрю скрин" if frames else "Умер: думаю, что собрать", draft="", problem="")
+        question = "Я умер. Что собрать и что делать?"
+        prompt = question + (
+            "\n\n(Это спросила программа сразу после смерти. Ответь блоками «ПРИЧИНА:» (одной фразой, почему "
+            "умер: по журналу, кто был рядом и что из спасения не нажато; если по данным не понять, так и скажи), "
+            "«КУПИТЬ:» и «СЕЙЧАС:» (что делать после возрождения), вместе до 55 слов, без «ВИЖУ». Инструменты "
+            "вызывай, только если без проверки нельзя.)"
+        )
+        unasked.update(asking="Умер: думаю, что собрать", draft="", problem="")
         maybe_reset()
         queue = asyncio.Queue()
         chat.running[KEY] = asyncio.create_task(
-            converse(question, frames, queue, prompt, "medium" if frames else "low", auto=True)
+            converse(question, [], queue, prompt, "low", auto=True)
         )
         task = chat.running[KEY]
         # No request is listening to this stream: the page polls for the progress kept here.
@@ -405,20 +431,16 @@ def frame(body):
     return out.getvalue()
 
 
-def keep(data):
-    SHOTS.mkdir(exist_ok=True)
-    (SHOTS / f"{time.time_ns()}.jpg").write_bytes(data)
-    for old in sorted(SHOTS.glob("*.jpg"))[:-6]:
-        old.unlink()
-
-
 async def shot(req):
-    """A screenshot posted as the raw body."""
+    """A screenshot the Windows program posts as the raw body: a hero panel or the scoreboard."""
     if not from_program(req):
         return Response(status_code=403)
     if "same" in req.query_params:  # no picture: the program has sent this one already
-        again(req.query_params["same"], slot_of(req.query_params.get("slot")))
-        return JSONResponse({})
+        lost = again(req.query_params["same"], slot_of(req.query_params.get("slot")))
+        return JSONResponse({"resend": lost})
+    kind = req.query_params.get("kind", "")
+    if kind not in ("tab", "hero"):
+        return JSONResponse({"error": "Неизвестный снимок: обнови программу"}, 400)
     body = bytearray()
     async for chunk in req.stream():
         body += chunk
@@ -428,26 +450,18 @@ async def shot(req):
         picture = await run_in_threadpool(frame, bytes(body))
     except (OSError, ValueError, Image.DecompressionBombError):
         return JSONResponse({"error": "Это не картинка PNG, JPEG или WebP"}, 400)
-    kind = req.query_params.get("kind", "")
-    log.info("скрин: %s, пришло %d байт, пробный=%s", kind or "по клавише", len(body), bool(req.query_params.get("test")))
-    await run_in_threadpool(logs.keep_shot, picture, kind if kind in ("tab", "hero") else "ask")
-    if kind in ("tab", "hero") and not req.query_params.get("test") and drafting():
+    test = bool(req.query_params.get("test"))
+    log.info("скрин: %s, пришло %d байт, пробный=%s", kind, len(body), test)
+    await run_in_threadpool(logs.keep_shot, picture, kind)
+    if not test and drafting():
         log.info("скрин %s не читаю: идёт выбор героев", kind)
         return JSONResponse({"skipped": "идёт выбор героев"})
     if not await run_in_threadpool(chat.ready):
         return JSONResponse({"error": chat.not_ready_error()}, 409)
-    if kind in ("tab", "hero") and req.query_params.get("test"):
+    if test:
         # The settings window of the program asks what would be read. Nothing is remembered.
         return JSONResponse({"text": await read(kind, picture)})
-    if kind in ("tab", "hero"):
-        take(kind, picture, req.query_params.get("id", ""), slot_of(req.query_params.get("slot")))
-        return JSONResponse({})
-    keep(picture)
-    if not chat.running:  # said at once: silence after the hotkey reads as "nothing was sent"
-        unasked.update(asking="Скрин пришёл", draft="")
-    waiting["frames"] = [*waiting["frames"], ("jpg", picture)][-4:]
-    waiting["at"] = time.time()
-    wake()
+    take(kind, picture, req.query_params.get("id", ""), slot_of(req.query_params.get("slot")))
     return JSONResponse({})
 
 
@@ -463,29 +477,6 @@ async def client_log(req):
     for line in body.decode(errors="replace").splitlines():
         logs.client.info("%s", line[:4000])
     return Response()
-
-
-async def sharex(req):
-    """The ShareX uploader settings: double click imports them."""
-    address = base_url()
-    uploader = {
-        "Version": "15.0.0",
-        "Name": "Dota Coach",
-        "DestinationType": "ImageUploader",
-        "RequestMethod": "POST",
-        "RequestURL": address + "/live/shot",
-        "Headers": {"x-coach": "1", "x-token": token()},
-        "Body": "Binary",
-        "URL": address,
-        "ErrorMessage": "{json:error}",
-    }
-    return JSONResponse(
-        uploader,
-        headers={
-            "Content-Disposition": 'attachment; filename="dota-coach.sxcu"',
-            "Cache-Control": "no-store",
-        },
-    )
 
 
 async def art(req):
@@ -513,7 +504,7 @@ def install(app):
         Route("/live/shot", shot, methods=["POST"]),
         Route("/live/log", client_log, methods=["POST"]),
         Route("/live/update", update, methods=["POST"]),
+        Route("/live/card", card, methods=["POST"]),
         Route("/live/DotaCoach.exe", overlay),
-        Route("/live/sharex", sharex),
         Route("/live/chat", talk, methods=["GET", "POST"]),
     ]

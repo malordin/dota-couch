@@ -26,13 +26,14 @@ public class Replay {
   }
   double start;
   String unit;
-  final String[] selected=new String[24], mask=new String[256], buttons=new String[13];
+  final String[] selected=new String[24], mask=new String[256], buttons=new String[15];
   final PrintWriter out=new PrintWriter(new BufferedWriter(new OutputStreamWriter(System.out)));
   Replay(int slot,String unit){
     this.slot=slot; this.unit=unit;
     for(int i=0;i<24;i++)selected[i]=String.format("m_vecPlayerTeamData.%04d.m_hSelectedHero",i);
     for(int i=0;i<256;i++)mask[i]=String.format("m_bNPCVisibleState.%04d",i);
-    for(int i=0;i<buttons.length;i++)buttons[i]=String.format(i<7?"m_vecAbilities.%04d":"m_hItems.%04d",i<7?i:i-7);
+    // Seven abilities, the six main slots, then the teleport scroll and the neutral item: they have slots of their own.
+    for(int i=0;i<buttons.length;i++)buttons[i]=String.format(i<7?"m_vecAbilities.%04d":"m_hItems.%04d",i<7?i:i<13?i-7:i+2);
   }
   static String name(Entity e){return e.getDtClass().getDtName();}
   static int num(Entity e,String k){Object v=e.getProperty(k);return v==null?0:((Number)v).intValue();}

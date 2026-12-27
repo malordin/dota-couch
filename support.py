@@ -4,7 +4,7 @@ replay, no model calls. The same lines go to the page and to the coach."""
 import collections, math
 
 import mistakes_detectors as det
-from replay import HARD, norm
+from replay import HARD, norm, open_timeline
 
 # Buttons that keep an ally alive. ponytail: a hand-kept list, a save missing from it is not counted.
 SAVES = {
@@ -44,7 +44,7 @@ def wanted(players, idx, teamfights):
 
 def _uses(txt_path, unit):
     """(second, button, target) for everything the player pressed, from the combat log."""
-    with txt_path.open() as f:
+    with open_timeline(txt_path) as f:
         for line in f:
             if line.startswith("E ") and unit in line:
                 a = line.split()

@@ -70,29 +70,58 @@ def sync(load):
             except Exception:
                 status.update(profile=-1, checked=int(now))
             next_check = now + 900
-        for mid, item in list(pending.items()):
-            if item.get("done") or item["retry"] > time.time():
-                continue
-            status["importing"] = mid
-            try:
-                key = job(int(mid), ME, load)
-                if key["status"] == "processing":
-                    break
-                if item.get("done") != "deleted":
-                    item["done"] = key["key"]
-                status["problem"] = ""
-            except Exception as e:
-                item["tries"] += 1
-                if item["tries"] >= 7 and list(DATA.glob(mid + "-*.report")):
-                    item["done"] = "summary"
-                item["retry"] = time.time() + min(
-                    14400, 90 * 2 ** min(7, item["tries"] - 1)
-                )
-                status["problem"] = f"{mid} · " + str(e)[:135]
-            status["importing"] = None
-            store(STATE, pending)
-            break
+        try:
+            import_next(load)
+        except Exception:  # a full disk, say: the thread must outlive it
+            logging.getLogger("coach").warning("Import step failed", exc_info=True)
         signal.wait(5)
+
+
+def playing():
+    import gsi  # it imports this module back
+
+    state, age = gsi.current()
+    # The score screen is not a game any more: the review of it is what the player is waiting for.
+    return bool(state) and age < 60 and gsi.game.get("phase") != "DOTA_GAMERULES_STATE_POST_GAME"
+
+
+def import_next(load):
+    """One replay from the queue. Not during a game: Java takes a gigabyte the answers need."""
+    if playing():
+        return
+    for mid, item in list(pending.items()):
+        if item.get("done") or item["retry"] > time.time():
+            continue
+        status["importing"] = mid
+        try:
+            key = job(int(mid), ME, load)
+            if key["status"] == "processing":
+                return
+            if item.get("done") != "deleted":
+                item["done"] = key["key"]
+            status["problem"] = ""
+        except Exception as e:
+            item["tries"] += 1
+            if item["tries"] >= 7 and list(DATA.glob(mid + "-*.report")):
+                item["done"] = "summary"
+            elif item["tries"] >= 3 and str(e).startswith("Укажи английское имя"):
+                item["done"] = "foreign"  # watched, not played: asking again won't put the player in it
+            item["retry"] = time.time() + min(
+                14400, 90 * 2 ** min(7, item["tries"] - 1)
+            )
+            status["problem"] = f"{mid} · " + str(e)[:135]
+        status["importing"] = None
+        store(STATE, pending)
+        return
+
+
+def parsed_now(mid):
+    """OpenDota has parsed a match that was given up on without its replay: try for the replay once more."""
+    item = pending.get(str(mid))
+    if item and item.get("done") == "summary":
+        item.pop("done")
+        item.update(tries=0, retry=0)
+        store(STATE, pending)
 
 
 BUILDING_VALUES = (
@@ -309,7 +338,8 @@ def key_fights(key):
     return _pick_key_fights(d, m)
 
 
-def pack(key):
+def pack(key, with_episodes=True):
+    """The facts of a match for the model. Cutting the second-by-second episodes reads the whole replay each time."""
     d = json.loads((DATA / (key + ".report")).read_text())
     idx = d["player"]
     p = d["players"][idx]
@@ -401,6 +431,7 @@ def pack(key):
     ]
     episodes = []
     top_mistakes = []
+    mres = None
     try:
         import mistakes
 
@@ -428,12 +459,12 @@ def pack(key):
     if top_mistakes:
         detail["mistakes"] = top_mistakes
     try:
-        found = mistakes.of(key).get("support")
+        found = mres and mres.get("support")
         if found:
             detail["support"] = found["lines"]
     except Exception:
         logging.getLogger("coach").warning("Support facts failed %s", key, exc_info=True)
-    if (DATA / (key + ".txt")).exists():
+    if with_episodes and (DATA / (key + ".txt")).exists():
         import fight  # it imports this module back
 
         for f in kf:

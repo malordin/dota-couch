@@ -42,6 +42,8 @@ def search(region, templates):
     """How well each template (n, h, w, c) fits at every place of the region: (n, rows, columns)."""
     height, width, _ = region.shape
     n, h, w, _ = templates.shape
+    if height < h or width < w:  # an area drawn too narrow in the program's settings: nothing fits it
+        return np.zeros((n, 1, 1), np.float32)
     shape = (height + h, width + w)
 
     def windows(a):

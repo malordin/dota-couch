@@ -166,7 +166,7 @@ def archive(match, messages=()):
             stamped = [{**msg, "lobby": True} for msg in stamped]  # a bot game or a demo: part of no real match
         path = DATA / "unfiled.live"
         kept = chat._read_live(path)
-        kept["messages"] += stamped
+        kept["messages"] = (kept["messages"] + stamped)[-400:]  # one file for everything: it only grew
         store(path, kept)
         return
     path = DATA / f"{m}.live"
@@ -187,7 +187,7 @@ def import_match():
 def track(old, new):
     """Turns two consecutive states into journal events and saves them."""
     if new["match"] != journal["match"]:
-        journal.update(match=new["match"], events=[], side="", nick="", heroes={}, picked=[], gear={}, board=None)
+        journal.update(match=new["match"], events=[], side="", nick="", heroes={}, picked=[], gear={}, board=None, news=None)
         recent.clear()
     if old and old["match"] != new["match"]:
         old = None
@@ -272,7 +272,7 @@ def story():
 
 
 def alert():
-    """What the coach says without being asked: at the start, after a death, when a saving item arrives."""
+    """What the coach says without being asked: an item an enemy got, a death, the start, a saving item, the buyback."""
     state, age = current()
     if not state or age >= 45:
         return None
@@ -280,6 +280,9 @@ def alert():
     told = habits.current()["list"]
     known = {h["id"]: h for h in told}
     say = lambda ident, text: {"id": f"{match}-{ident}", "text": text}
+    news = journal.get("news")
+    if news and time.time() - news["at"] < 30:
+        return say(news["id"], news["text"])
     death = next((e for e in reversed(journal["events"]) if e["kind"] == "death"), None)
     if death and 0 <= clock - death["clock"] <= 60:
         parts, habit = [], None
@@ -301,7 +304,8 @@ def alert():
             habit = habit or known.get("again")
         if habit:
             parts.append("Это не в первый раз: " + habit["stat"] + ".")
-        return say(death["clock"], " ".join(parts)) if parts else None
+        if parts:
+            return say(death["clock"], " ".join(parts))
     if told and clock <= 60:
         return say("start", "На эту катку: " + " ".join(h["remind"] for h in told[:2]))
     for e in reversed(journal["events"]):
@@ -309,7 +313,41 @@ def alert():
             for name, (item, label) in habits.SAVES.items():
                 if e["name"] == item and "save:" + name in known:
                     return say(item, f"{label} есть. " + known["save:" + name]["remind"])
+    # Late in the game a death without the buyback can end it. The id changes every four minutes: not more often.
+    short = state.get("buyback_cost", 0) - state.get("gold", 0)
+    if clock >= 30 * 60 and state.get("alive") and not state.get("buyback_cooldown") and short > 0:
+        return say(f"buyback-{clock // 240}", f"На выкуп не хватает {short} золота: умрёшь сейчас, не откупишься.")
     return None
+
+
+# What changes a fight when an enemy gets it, and what to do about it. Old mechanics, not patch numbers.
+THREATS = {
+    "Black King Bar": "магия и контроль по нему не пройдут, пережди и бей после",
+    "Blink Dagger": "может прыгнуть первым, не стой впереди",
+    "Orchid Malevolence": "сайленс: один не ходи, держи Eul или Manta",
+    "Bloodthorn": "сайленс и криты: один не ходи, держи Eul или Manta",
+    "Scythe of Vyse": "хекс: нажимай Black King Bar до него",
+    "Silver Edge": "ходит в инвизе и отключает пассивки, нужны Dust",
+    "Shadow Blade": "ходит в инвизе, нужны Dust",
+    "Butterfly": "физ мажет, нужен Monkey King Bar",
+    "Ghost Scepter": "от атак уходит в призрака, добивай магией",
+    "Nullifier": "снимает Ghost и Glimmer, на них не надейся",
+    "Linken's Sphere": "сначала сбей Linken's дешёвым кастом",
+    "Blade Mail": "под Blade Mail не бей в полную",
+    "Refresher Orb": "ульт будет дважды, не считай его потраченным",
+}
+
+
+def threat(unit, hero, items, before):
+    """Says once that an enemy has got something that changes a fight."""
+    own = {"radiant": 2, "dire": 3}.get(journal.get("side"))
+    team = (journal.get("heroes") or {}).get(unit)
+    fresh = [x for x in items if x in THREATS and x not in before]
+    if own and team and team != own and fresh:
+        journal["news"] = {
+            "at": time.time(), "id": f"{unit}-{fresh[0]}",
+            "text": " ".join(f"У {hero} {x}: {THREATS[x]}." for x in fresh[:2]),
+        }
 
 
 def note(data, match):
