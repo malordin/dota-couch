@@ -78,6 +78,89 @@ fn replace(exe: &Path, program: &[u8]) -> io::Result<()> {
     done
 }
 
+/// The file that makes Dota tell the coach about the game. The server hands out the same one.
+fn gsi_cfg(url: &str, token: &str) -> String {
+    include_str!("../../gsi.cfg").replace("{url}", url).replace("{token}", token)
+}
+
+/// The quoted words of a line of Steam's text files, as written there, with the escapes.
+fn quoted(line: &str) -> Vec<&str> {
+    let mut words = Vec::new();
+    let (mut from, mut escaped) = (None, false);
+    for (at, symbol) in line.char_indices() {
+        match symbol {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '"' => match from.take() {
+                Some(from) => words.push(&line[from..at]),
+                None => from = Some(at + 1),
+            },
+            _ => {}
+        }
+    }
+    words
+}
+
+/// The folders Steam keeps games in, from its libraryfolders.vdf.
+fn libraries(folders: &str) -> Vec<String> {
+    folders
+        .lines()
+        .filter_map(|line| match quoted(line)[..] {
+            ["path", path] => Some(path.replace("\\\\", "\\")),
+            _ => None,
+        })
+        .collect()
+}
+
+/// What Dota needs on its command line to send anything at all.
+const OPTION: &str = "-gamestateintegration";
+
+#[derive(Debug, PartialEq)]
+enum Launch {
+    /// The option is there already.
+    There,
+    /// The whole localconfig.vdf with the option added.
+    Add(String),
+    /// Dota was never started under this account.
+    NoDota,
+}
+
+/// Looks for Dota's launch options in an account's localconfig.vdf. Nothing but the one line changes: the file
+/// holds all the rest of the player's Steam settings.
+fn launch_option(vdf: &str) -> Launch {
+    const DOTA: [&str; 6] = ["UserLocalConfigStore", "Software", "Valve", "Steam", "apps", "570"];
+    let newline = if vdf.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut open: Vec<&str> = Vec::new();
+    let (mut key, mut at) = ("", 0);
+    for line in vdf.split_inclusive('\n') {
+        let inside = open.len() == DOTA.len() && open.iter().zip(DOTA).all(|(a, b)| a.eq_ignore_ascii_case(b));
+        match (line.trim(), &quoted(line)[..]) {
+            ("{", _) => open.push(key),
+            ("}", _) if inside => {
+                // The block ends without any launch options: they go right before the brace.
+                let indent = &line[..line.len() - line.trim_start().len()];
+                let added = format!("{indent}\t\"LaunchOptions\"\t\t\"{OPTION}\"{newline}");
+                return Launch::Add(format!("{}{added}{}", &vdf[..at], &vdf[at..]));
+            }
+            ("}", _) => {
+                open.pop();
+            }
+            (_, &[name]) => key = name,
+            (_, &[name, value]) if inside && name.eq_ignore_ascii_case("LaunchOptions") => {
+                if value.contains(OPTION) {
+                    return Launch::There;
+                }
+                let end = at + line.rfind('"').unwrap_or_default(); // the closing quote of the value
+                let space = if value.is_empty() { "" } else { " " };
+                return Launch::Add(format!("{}{space}{OPTION}{}", &vdf[..end], &vdf[end..]));
+            }
+            _ => {}
+        }
+        at += line.len();
+    }
+    Launch::NoDota
+}
+
 /// x, y, width and height as parts of the game window, so it holds at any resolution.
 type Zone = [f64; 4];
 
@@ -103,6 +186,8 @@ struct Config {
     table: Option<Zone>,
     /// Position and size of the coach window.
     window: Option<[i32; 4]>,
+    /// The player said no to restarting Steam: not asked again unless they press the button.
+    steam_declined: bool,
 }
 
 impl Default for Config {
@@ -120,6 +205,7 @@ impl Default for Config {
             panel: None,
             table: None,
             window: None,
+            steam_declined: false,
         }
     }
 }
@@ -308,6 +394,42 @@ mod tests {
         assert_eq!(address(" 192.168.0.5:8765/ "), "http://192.168.0.5:8765");
         assert_eq!(address("https://coach.example"), "https://coach.example");
         assert_eq!(address(""), "");
+    }
+
+    #[test]
+    fn the_game_is_told_where_the_coach_is() {
+        let file = gsi_cfg("http://10.0.0.1:8765", "abc");
+        assert!(file.contains("\"http://10.0.0.1:8765/gsi\"") && file.contains("\"token\" \"abc\""));
+    }
+
+    #[test]
+    fn steam_libraries_are_found() {
+        let folders = "\"libraryfolders\"\n{\n\t\"0\"\n\t{\n\t\t\"path\"\t\t\"D:\\\\Games\\\\Steam\"\n\t}\n}\n";
+        assert_eq!(libraries(folders), vec![r"D:\Games\Steam"]);
+    }
+
+    /// A localconfig.vdf with the given lines inside Dota's block, and a look-alike block elsewhere.
+    fn local_config(dota: &str) -> String {
+        let text = format!(
+            "\"UserLocalConfigStore\"\n{{\n\t\"apps\"\n\t{{\n\t\t\"570\"\n\t\t{{\n\t\t}}\n\t}}\n\
+             \t\"Software\"\n\t{{\n\t\t\"Valve\"\n\t\t{{\n\t\t\t\"Steam\"\n\t\t\t{{\n\t\t\t\t\"Apps\"\n\t\t\t\t{{\n\
+             \t\t\t\t\t\"730\"\n\t\t\t\t\t{{\n\t\t\t\t\t\t\"LaunchOptions\"\t\t\"-novid\"\n\t\t\t\t\t}}\n\
+             \t\t\t\t\t\"570\"\n\t\t\t\t\t{{\n{dota}\t\t\t\t\t}}\n\t\t\t\t}}\n\t\t\t}}\n\t\t}}\n\t}}\n}}\n"
+        );
+        text.replace('\n', "\r\n")
+    }
+
+    #[test]
+    fn the_launch_option_is_added_once_and_to_dota_only() {
+        let line = |value: &str| format!("\t\t\t\t\t\t\"LaunchOptions\"\t\t\"{value}\"\n");
+        let empty = local_config("");
+        assert_eq!(launch_option(&empty), Launch::Add(local_config(&line("-gamestateintegration"))));
+        let own = local_config(&line(r#"-novid +exec \"my cfg\""#));
+        let added = local_config(&line(r#"-novid +exec \"my cfg\" -gamestateintegration"#));
+        assert_eq!(launch_option(&own), Launch::Add(added.clone()));
+        assert_eq!(launch_option(&added), Launch::There);
+        assert_eq!(launch_option(&local_config(&line(""))), Launch::Add(local_config(&line("-gamestateintegration"))));
+        assert_eq!(launch_option("\"UserLocalConfigStore\"\n{\n}\n"), Launch::NoDota);
     }
 
     #[test]

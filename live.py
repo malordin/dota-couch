@@ -1,6 +1,7 @@
 """The conversation with the coach during a match: questions from the page, screenshots of the window over the game, the question after a death."""
 
 import asyncio, base64, hmac, io, json, logging, threading, time
+from pathlib import Path
 from PIL import Image
 from starlette.concurrency import run_in_threadpool
 from starlette.responses import JSONResponse, Response
@@ -155,29 +156,8 @@ async def receive(req):
 
 
 async def config(req):
-    text = f""""Dota Coach"
-{{
-    "uri"       "{base_url()}/gsi"
-    "timeout"   "5.0"
-    "buffer"    "0.5"
-    "throttle"  "1.0"
-    "heartbeat" "15.0"
-    "data"
-    {{
-        "provider"  "1"
-        "map"       "1"
-        "minimap"   "1"
-        "player"    "1"
-        "hero"      "1"
-        "abilities" "1"
-        "items"     "1"
-    }}
-    "auth"
-    {{
-        "token" "{token()}"
-    }}
-}}
-"""
+    # The same template is built into the Windows program, which puts the file in place itself.
+    text = Path(__file__).with_name("gsi.cfg").read_text().replace("{url}", base_url()).replace("{token}", token())
     return Response(
         text,
         media_type="application/octet-stream",
@@ -481,10 +461,10 @@ async def client_log(req):
 
 async def art(req):
     try:
-        top = await run_in_threadpool(dota.art_top, req.query_params.get("unit", ""))
+        box = await run_in_threadpool(dota.art_box, req.query_params.get("unit", ""))
     except Exception:
-        return JSONResponse({"top": 0}, 404)
-    return JSONResponse({"top": top}, headers={"Cache-Control": "max-age=86400"})
+        return JSONResponse({"box": None}, 404)
+    return JSONResponse({"box": box}, headers={"Cache-Control": "max-age=86400"})
 
 
 async def names(req):

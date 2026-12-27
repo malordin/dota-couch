@@ -22,6 +22,7 @@ FROM messense/cargo-xwin:latest@sha256:f6767984464ce67e6647fa159194c302985bb8251
 RUN cargo xwin cache xwin
 WORKDIR /src
 COPY overlay/ ./
+COPY gsi.cfg /
 # Crates and compiled dependencies stay between builds (downloading them took minutes), only the program is compiled.
 # touch: cargo goes by file times, and a file restored from a backup may look older than what was built last.
 ENV CARGO_TARGET_DIR=/target
@@ -52,7 +53,7 @@ RUN ln -s ../lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
 RUN mkdir /codex /agy && chown 10001:10001 /codex /agy && chmod 700 /codex /agy
 ENV CODEX_HOME=/codex PI_CODING_AGENT_DIR=/codex/pi AGY_HOME=/agy AGY_CLI_DISABLE_AUTO_UPDATE=1 AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 COPY --from=program /out /app/overlay
-COPY *.py pi-websearch.ts ./
+COPY *.py pi-websearch.ts gsi.cfg ./
 COPY --from=site /web/out ./web
 USER 10001:10001
 CMD ["python","-Bu","server.py"]

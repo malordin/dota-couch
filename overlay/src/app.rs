@@ -22,6 +22,7 @@ use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Dwm::DwmFlush;
 use windows_sys::Win32::Graphics::Gdi::*;
 use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+use windows_sys::Win32::System::Registry::*;
 use windows_sys::Win32::System::Threading::*;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -29,7 +30,7 @@ use wry::http::{header::CONTENT_TYPE, HeaderValue, Response};
 use wry::{PageLoadEvent, WebContext, WebView, WebViewBuilder};
 
 use crate::logfile::{self, note};
-use crate::{Area, Config};
+use crate::{Area, Config, Launch};
 
 /// One batch of the log on its way to the server at a time; the trouble is written down once, not on every try.
 static UPLOADING: AtomicBool = AtomicBool::new(false);
@@ -86,6 +87,24 @@ fn down(key: u16) -> bool {
     unsafe { GetAsyncKeyState(i32::from(key)) as u16 & 0x8000 != 0 }
 }
 
+/// The file a running process was started from, in small letters.
+fn program_of(id: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
+        if process.is_null() {
+            return None;
+        }
+        let mut name = [0u16; 1024];
+        let mut length = name.len() as u32;
+        let found = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut length);
+        // A process that has exited still opens while anyone holds on to it.
+        let mut code = 0;
+        let running = GetExitCodeProcess(process, &mut code) != 0 && code == STILL_ACTIVE as u32;
+        CloseHandle(process);
+        (found != 0 && running).then(|| String::from_utf16_lossy(&name[..length as usize]).to_lowercase())
+    }
+}
+
 /// The area of the Dota window on screen, when it is the one being played.
 fn dota() -> Option<Area> {
     unsafe {
@@ -95,15 +114,7 @@ fn dota() -> Option<Area> {
         }
         let mut id = 0;
         GetWindowThreadProcessId(window, &mut id);
-        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, id);
-        if process.is_null() {
-            return None;
-        }
-        let mut name = [0u16; 1024];
-        let mut length = name.len() as u32;
-        let found = QueryFullProcessImageNameW(process, 0, name.as_mut_ptr(), &mut length);
-        CloseHandle(process);
-        if found == 0 || !String::from_utf16_lossy(&name[..length as usize]).to_lowercase().ends_with("\\dota2.exe") {
+        if !program_of(id)?.ends_with("\\dota2.exe") {
             return None;
         }
         let mut corner: POINT = zeroed();
@@ -123,6 +134,132 @@ fn dota() -> Option<Area> {
 /// Whether the game is running at all, in front or not.
 fn dota_open() -> bool {
     unsafe { !FindWindowW(null(), wide("Dota 2").as_ptr()).is_null() }
+}
+
+/// A value Steam keeps in the registry, written into `into`; returns its size in bytes.
+fn steam_value(key: &str, name: &str, kind: u32, into: *mut c_void, mut size: u32) -> Option<u32> {
+    let (key, name) = (wide(key), wide(name));
+    let failed = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), kind, null_mut(), into, &mut size)
+    };
+    (failed == 0).then_some(size)
+}
+
+fn steam_folder() -> Option<PathBuf> {
+    let mut text = [0u16; 1024];
+    let size = steam_value(r"Software\Valve\Steam", "SteamPath", RRF_RT_REG_SZ, text.as_mut_ptr().cast(), 2048)?;
+    Some(String::from_utf16_lossy(&text[..(size as usize / 2).saturating_sub(1)]).into())
+}
+
+/// The process of the running Steam. The number in the registry is left behind when Steam crashes.
+fn steam_process() -> Option<u32> {
+    let mut id = 0u32;
+    let into = (&mut id as *mut u32).cast();
+    steam_value(r"Software\Valve\Steam\ActiveProcess", "pid", RRF_RT_REG_DWORD, into, 4)?;
+    program_of(id)?.ends_with("\\steam.exe").then_some(id)
+}
+
+/// While this is under way the program must not be restarted: it may have Steam closed.
+static SETTING_UP: AtomicBool = AtomicBool::new(false);
+
+/// Puts in place what makes Dota tell the coach about the game: the file the game reads for that and the launch
+/// option. Says what came of it, and whether the player refused to have Steam restarted.
+fn connect_dota(url: &str, token: &str, may_ask: bool) -> (String, bool) {
+    let said = |text: &str| (text.to_string(), false);
+    let Some(steam) = steam_folder() else { return said("Не нашёл Steam на этом компьютере.") };
+    let folders = std::fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).unwrap_or_default();
+    let game = std::iter::once(steam.clone())
+        .chain(crate::libraries(&folders).into_iter().map(PathBuf::from))
+        .map(|library| library.join("steamapps/common/dota 2 beta/game/dota"))
+        .find(|game| game.join("cfg").is_dir());
+    let Some(game) = game else { return said("Не нашёл папку Dota.") };
+
+    let file = game.join("cfg/gamestate_integration/gamestate_integration_dotacoach.cfg");
+    let wanted = crate::gsi_cfg(url, token);
+    let mut news = "Файл связи на месте.".to_string();
+    if std::fs::read_to_string(&file).ok().as_deref() != Some(wanted.as_str()) {
+        let written = file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&file, wanted));
+        if let Err(error) = written {
+            return (format!("Не смог записать {}: {error}", file.display()), false);
+        }
+        news = "Файл связи положил.".into();
+        if dota_open() {
+            news.push_str(" Перезапусти Dota.");
+        }
+    }
+
+    // One for every account that has signed in on this computer.
+    let accounts: Vec<PathBuf> = std::fs::read_dir(steam.join("userdata"))
+        .map(|found| found.flatten().map(|folder| folder.path().join("config/localconfig.vdf")).collect())
+        .unwrap_or_default();
+    let look = || {
+        accounts
+            .iter()
+            .filter_map(|file| Some((file, crate::launch_option(&std::fs::read_to_string(file).ok()?))))
+            .collect::<Vec<_>>()
+    };
+    let found = look();
+    if !found.iter().any(|(_, launch)| matches!(launch, Launch::Add(_))) {
+        return if found.iter().any(|(_, launch)| *launch == Launch::There) {
+            (format!("{news} Параметр запуска стоит."), false)
+        } else {
+            let by_hand = "Параметр запуска добавь сам: в Steam свойства Dota 2, -gamestateintegration";
+            (format!("{news} {by_hand}."), false)
+        };
+    }
+
+    // Steam writes its settings over the file when it closes, so it has to be closed while the file is changed.
+    let running = steam_process();
+    if let Some(id) = running {
+        if dota_open() {
+            return (format!("{news} Закрой Dota и нажми «Настроить Dota»: добавлю параметр запуска."), false);
+        }
+        if !may_ask {
+            return (format!("{news} Параметра запуска нет: нажми «Настроить Dota»."), false);
+        }
+        let question = "Чтобы тренер видел игру, Dota нужен параметр запуска -gamestateintegration.\n\n\
+                        Закрыть Steam, добавить параметр и открыть Steam снова? Всё, что запущено из Steam, закроется.";
+        let answer = unsafe {
+            MessageBoxW(
+                null_mut(),
+                wide(question).as_ptr(),
+                wide("Dota Coach").as_ptr(),
+                MB_YESNO | MB_ICONQUESTION | MB_TOPMOST | MB_SETFOREGROUND,
+            )
+        };
+        if answer != IDYES {
+            return (format!("{news} Параметр запуска не добавлен: нажми «Настроить Dota», когда будет удобно."), true);
+        }
+        if let Err(error) = std::process::Command::new(steam.join("steam.exe")).arg("-shutdown").spawn() {
+            return (format!("{news} Не смог закрыть Steam: {error}"), false);
+        }
+        let asked = Instant::now();
+        while program_of(id).is_some_and(|name| name.ends_with("\\steam.exe")) {
+            if asked.elapsed() > Duration::from_secs(60) {
+                return (format!("{news} Steam не закрылся: закрой его сам и нажми «Настроить Dota»."), false);
+            }
+            std::thread::sleep(Duration::from_millis(500));
+        }
+    }
+
+    let mut result = format!("{news} Параметр запуска добавил.");
+    // Read anew: Steam has just saved its own.
+    for (file, launch) in look() {
+        let Launch::Add(changed) = launch else { continue };
+        let new = file.with_extension("vdf.new");
+        let done = std::fs::copy(file, file.with_extension("vdf.before-dotacoach"))
+            .and_then(|_| std::fs::write(&new, changed))
+            .and_then(|()| std::fs::rename(&new, file));
+        if let Err(error) = done {
+            result = format!("{news} Не смог добавить параметр запуска: {error}");
+        }
+    }
+    if running.is_some() {
+        if let Err(error) = std::process::Command::new(steam.join("steam.exe")).spawn() {
+            result.push_str(&format!(" Steam открой сам: {error}"));
+        }
+    }
+    (result, false)
 }
 
 /// The pixels of the area, four bytes each, blue first, top row first.
@@ -246,6 +383,8 @@ enum Msg {
     Up,
     Tested(String),
     Update(Result<Option<Vec<u8>>, String>),
+    /// What came of setting Dota up, and whether the player refused the restart of Steam.
+    Dota(String, bool),
 }
 
 struct Shot {
@@ -307,6 +446,8 @@ struct App {
     /// When to take the picture the player asked for in the settings.
     capture_at: Option<Instant>,
     frame: Option<(Vec<u8>, i32, i32)>,
+    /// What the last look at Dota's settings found, for the settings page.
+    dota_news: String,
 }
 
 impl App {
@@ -464,8 +605,34 @@ impl App {
                 "default_url": self.default_url,
                 "hotkey_ok": self.toggle.is_some(),
                 "build": self.build,
+                "dota": self.dota_news,
             }),
         );
+    }
+
+    /// Away from the event loop: closing Steam takes a while, and the question waits for the player.
+    fn set_up_dota(&mut self, asked: bool) {
+        if SETTING_UP.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let may_ask = asked || !self.config.steam_declined;
+        note("настройка Dota: проверяю"); // on disk before anything of Steam's is touched
+        let (url, token, proxy) = (self.url(), self.token.clone(), self.proxy.clone());
+        std::thread::spawn(move || {
+            let (news, declined) = connect_dota(&url, &token, may_ask);
+            SETTING_UP.store(false, Ordering::Relaxed);
+            let _ = proxy.send_event(Msg::Dota(news, declined));
+        });
+    }
+
+    fn dota_set_up(&mut self, news: String, declined: bool) {
+        note(&format!("настройка Dota: {news}"));
+        if declined && !self.config.steam_declined {
+            self.config.steam_declined = true;
+            self.save();
+        }
+        self.tell("connected", json!(news));
+        self.dota_news = news;
     }
 
     fn show_log(&self) {
@@ -517,6 +684,7 @@ impl App {
             Some("save") => {
                 let Ok(mut config) = serde_json::from_value::<Config>(message["config"].clone()) else { return };
                 config.window = self.config.window;
+                config.steam_declined = self.config.steam_declined;
                 config.url = crate::address(&config.url);
                 self.config = config;
                 self.save();
@@ -539,6 +707,7 @@ impl App {
             }
             Some("back") => self.back(),
             Some("logs") => self.open_logs(),
+            Some("dota") => self.set_up_dota(true),
             Some("update") => {
                 self.asked = true;
                 self.look_for_update();
@@ -650,6 +819,10 @@ impl App {
         self.checking = false;
         let asked = std::mem::take(&mut self.asked);
         let first = std::mem::take(&mut self.first_check);
+        // At the start, once it is clear no restart is coming: it would cut the setting up in half.
+        if first && !matches!(found, Ok(Some(_))) {
+            self.set_up_dota(false);
+        }
         let program = match found {
             Ok(Some(program)) => program,
             Ok(None) => {
@@ -667,7 +840,7 @@ impl App {
         // Unasked it restarts only when that interrupts nothing: not over a game and not under the player's hands.
         let playing = dota_open();
         let in_use = self.window.is_visible() && unsafe { GetForegroundWindow() } == self.window.hwnd() as HWND;
-        if !(asked || first) && (playing || in_use) {
+        if SETTING_UP.load(Ordering::Relaxed) || (!(asked || first) && (playing || in_use)) {
             return note("есть новая версия: поставлю, когда Dota будет закрыта");
         }
         if let Err(error) = crate::replace(&self.exe, &program) {
@@ -1004,6 +1177,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
         uploaded_at: Instant::now(),
         capture_at: None,
         frame: None,
+        dota_news: String::new(),
     };
     let escape = HotKey::new(None, Code::Escape);
     app.take_hotkey();
@@ -1028,6 +1202,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             Event::UserEvent(Msg::Tested(text)) => app.tell("tested", json!(text)),
             Event::UserEvent(Msg::Update(found)) => app.updated(found),
             Event::UserEvent(Msg::Forget(id)) => app.forget(id),
+            Event::UserEvent(Msg::Dota(news, declined)) => app.dota_set_up(news, declined),
             Event::UserEvent(Msg::Up) => app.up = true,
             Event::UserEvent(Msg::Sent { id, picture, result }) => {
                 // The sound follows the answer: it says the coach has the picture.

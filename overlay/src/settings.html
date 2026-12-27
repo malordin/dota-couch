@@ -41,6 +41,10 @@
 <body>
 <header><button id="back">← Назад</button> Настройки окна</header>
 
+<h2>Связь с Dota</h2>
+<button class="wide" id="connect">Настроить Dota</button>
+<p class="dim" id="connect_news">Кладёт файл связи в папку игры и добавляет параметр запуска. При запуске программа делает это сама.</p>
+
 <h2>Что снимается</h2>
 <button class="main wide capture">Выбрать области на экране</button>
 <p class="dim">Окно спрячется на 5 секунд: переключись в Dota и открой то, что будешь обводить (панель героя или таблицу, клавишу держи). Потом кадр откроется на весь экран.</p>
@@ -138,7 +142,12 @@ function state(s) {
   $("url").value = config.url;
   $("url").placeholder = s.default_url;
   $("build").textContent = "Сборка " + (s.build || "без номера");
+  if (s.dota) connected(s.dota);
   draw();
+}
+function connected(text) {
+  $("connect").disabled = false;
+  $("connect_news").textContent = text;
 }
 function frame(url) {
   $("problem").textContent = "";
@@ -231,6 +240,11 @@ $("sound").onchange = (e) => { config.sound = e.target.checked; save(); };
 $("hero_minutes").onchange = (e) => { config.hero_minutes = Math.min(60, Math.max(0, Math.round(Number(e.target.value) || 0))); save(); };
 $("url").onchange = (e) => { config.url = e.target.value.trim(); save(); };
 
+$("connect").onclick = () => {
+  $("connect").disabled = true;
+  $("connect_news").textContent = "Настраиваю…";
+  send({ cmd: "dota" });
+};
 $("back").onclick = () => send({ cmd: "back" });
 $("logs").onclick = () => send({ cmd: "logs" });
 $("update").onclick = () => {

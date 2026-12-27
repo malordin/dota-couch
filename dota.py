@@ -73,19 +73,20 @@ def is_ultimate(name):
     return cd >= 30
 
 
-def art_top(unit):
-    """How far below the top of its picture a hero's 3D render starts, as a share of the height."""
+def art_box(unit):
+    """Where the hero is inside the square of its 3D render: left, top, right, bottom as shares of the side."""
     name = unit.removeprefix("npc_dota_hero_")
     if not re.fullmatch(r"[a-z_]{2,40}", name):
         raise ValueError("Unknown hero")
     file = DATA / "art.json"
     known = json.loads(file.read_text()) if file.exists() else {}
-    if name not in known:
+    if not isinstance(known.get(name), list):  # an older copy kept one number
         answer = httpx.get(f"{CDN}/apps/dota2/videos/dota_react/heroes/renders/{name}.png", timeout=16)
         answer.raise_for_status()
         alpha = Image.open(io.BytesIO(answer.content)).getchannel("A")
         box = alpha.point(lambda a: 255 if a > 40 else 0).getbbox()
-        known[name] = round(box[1] / alpha.height, 3) if box else 0
+        box = box or (0, 0, *alpha.size)
+        known[name] = [round(edge / side, 3) for edge, side in zip(box, alpha.size * 2)]
         store(file, known)
     return known[name]
 

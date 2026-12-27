@@ -835,6 +835,11 @@ export default function Live({
 
           <details className="card p-4">
             <summary className="font-semibold">Как подключить Dota</summary>
+            {state?.overlay && (
+              <p className="mt-2 text-[13px] text-dim">
+                Если запускаешь DotaCoach.exe, делать это не надо: программа сама кладёт файл и добавляет параметр запуска.
+              </p>
+            )}
             <ol className="mt-3 grid list-decimal gap-2 pl-5 text-[14px]">
               <li>
                 <a id="cfg" className="time" href="/live/config" download>
