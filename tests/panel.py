@@ -54,6 +54,11 @@ assert sorted(found) == sorted([*full.values(), "vial"]), found
 assert scale == 1.0, scale
 assert panel.owner(shot, panel.Abilities(kits), scale)[0] == "lion"
 
+# The round slot looks like a square icon to the search: that must not throw the whole inventory away.
+odd = draw(full, hero="lion")
+odd.paste(items["other0"].resize((80, 58), Image.LANCZOS), (900 + 254, 38 + 44))
+assert sorted(panel.inventory(odd, icons)[0] or []) == sorted(full.values()), panel.inventory(odd, icons)
+
 # Nothing is made up: an empty slot, a grey neutral slot, a hero whose icons are not among those given.
 assert panel.inventory(draw({(0, 0): "blink"}), icons)[0] == ["blink"]
 assert panel.inventory(draw({}), icons) == (None, None)

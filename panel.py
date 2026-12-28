@@ -196,7 +196,6 @@ def inventory(picture, icons):
         column, row = round((x - ox) / PITCH[0]), round((y - oy) / PITCH[1])
         return 0 <= column < 3 and 0 <= row < 3 and abs(x - ox - column * PITCH[0]) <= 3 and abs(y - oy - row * PITCH[1]) <= 3
 
-    _, bx, by = hits[0]
     known, best = {}, None
 
     def at(x, y, row):
@@ -204,18 +203,23 @@ def inventory(picture, icons):
             known[x, y, row] = slot(region, icons, x, y, row)
         return known[x, y, row]
 
-    # The surest hit is in one of nine slots; the right one puts the other slots where there are items.
-    for row in range(3):
-        for column in range(3):
-            ox, oy = bx - column * PITCH[0], by - row * PITCH[1]
-            if ox < 0 or oy < 0 or not all(place(x, y, ox, oy) for score, x, y in hits if score >= 0.85):
-                continue
-            # The place is judged by the six slots in use and the round one: the backpack is nearly empty and grey.
-            got = [at(ox + c * PITCH[0], oy + r * PITCH[1], r) for r in range(2) for c in range(3)]
-            round_one = neutral(region, icons, ox, oy)
-            total = sum(score for name, score in got if name) + (2 * round_one[1] if round_one[0] else 0)
-            if not best or total > best[0]:
-                best = total, ox, oy, got, round_one
+    # A sure hit is in one of nine slots; the right one puts the other slots where there are items. Not only the
+    # surest: the round slot to the right can look like a square icon too.
+    for _, bx, by in hits[:3]:
+        for row in range(3):
+            for column in range(3):
+                ox, oy = bx - column * PITCH[0], by - row * PITCH[1]
+                # What lies to the right of the grid is the round slot and says nothing against the place.
+                if ox < 0 or oy < 0 or not all(
+                    place(x, y, ox, oy) for score, x, y in hits if score >= 0.85 and x - ox <= 2 * PITCH[0] + 20
+                ):
+                    continue
+                # The place is judged by the six slots in use and the round one: the backpack is nearly empty and grey.
+                got = [at(ox + c * PITCH[0], oy + r * PITCH[1], r) for r in range(2) for c in range(3)]
+                round_one = neutral(region, icons, ox, oy)
+                total = sum(score for name, score in got if name) + (2 * round_one[1] if round_one[0] else 0)
+                if not best or total > best[0]:
+                    best = total, ox, oy, got, round_one
     if not best:
         return None, None
     _, ox, oy, got, round_one = best
