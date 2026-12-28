@@ -29,6 +29,9 @@ def ability_name(key):
 
 
 MISS = re.compile("evasion|miss_chance|miss_rate|blind_pct")
+# The constants name evasion here too, but it is no reason to buy Monkey King Bar: Phantom Rush has it only for the
+# dash to the target, and Snapfire's miss chance is on her own attacks.
+NOT_EVASION = {"phantom_lancer_phantom_edge", "snapfire_buckshot"}
 
 
 def evasion(unit):
@@ -37,8 +40,8 @@ def evasion(unit):
     return [
         every[key].get("dname") or key
         for key in (kits.get(unit) or {}).get("abilities", [])
-        if any(MISS.search(x.get("key", "")) and re.search("[1-9]", str(x.get("value")))
-               for x in (every.get(key) or {}).get("attrib", []))
+        if key not in NOT_EVASION and any(MISS.search(x.get("key", "")) and re.search("[1-9]", str(x.get("value")))
+                                          for x in (every.get(key) or {}).get("attrib", []))
     ]
 
 

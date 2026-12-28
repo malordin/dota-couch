@@ -257,6 +257,69 @@ def track(old, new):
         archive(journal["match"])
 
 
+OBJECTIVES = {"roshan_killed": "roshan", "aegis_picked_up": "aegis", "aegis_denied": "denied"}
+AEGIS = 300  # seconds it lasts
+
+
+def objectives(data, match):
+    """Roshan and the Aegis into the journal, from the game's own events. The game repeats them for a while."""
+    events, area_now, side = data.get("events"), data.get("map") or {}, journal.get("side")
+    if match != journal["match"] or not side or not isinstance(events, list):
+        return
+    found = []
+    for event in events:
+        kind = OBJECTIVES.get(event.get("event_type")) if isinstance(event, dict) else None
+        if not kind:
+            continue
+        clock = int(event.get("game_time", 0) - area_now.get("game_time", 0) + area_now.get("clock_time", 0))
+        known = journal["events"] + found
+        if any(e["kind"] == kind and abs(e["clock"] - clock) <= 3 for e in known):
+            continue
+        entry = {"clock": clock, "kind": kind}
+        if kind == "roshan":
+            entry["ours"] = event.get("killed_by_team") == side
+        elif kind == "aegis":
+            # The killers pick it up, unless it was snatched. Without the kill at hand: the first five are Radiant.
+            kill = next((e for e in reversed(known) if e["kind"] == "roshan"), None)
+            entry["ours"] = (kill["ours"] != bool(event.get("snatched")) if kill
+                             else (event.get("player_id", 0) < 5) == (side == "radiant"))
+        found.append(entry)
+    if found:
+        logging.getLogger("coach").info("журнал %s: %s", match, found)
+        journal["events"] = sorted(journal["events"] + found, key=lambda e: e["clock"])[-150:]
+        store(JOURNAL, journal)
+        archive(match)
+
+
+def minute(clock):
+    return f"{clock // 60}:{clock % 60:02d}"
+
+
+def latest(kind):
+    return next((e for e in reversed(journal["events"]) if e["kind"] == kind), None)
+
+
+def roshan():
+    """Who holds the Aegis and when Roshan died, for the model."""
+    state, age = current()
+    if not state or age >= 45:
+        return ""
+    clock, lines = state["clock"], []
+    aegis, kill = latest("aegis"), latest("roshan")
+    if aegis and 0 <= clock - aegis["clock"] < AEGIS:
+        lines.append(
+            f"AEGIS {'у наших' if aegis['ours'] else 'у врагов'}: взят в {minute(aegis['clock'])}, пропадёт в "
+            f"{minute(aegis['clock'] + AEGIS)}, раньше только если носителя убьют (этого игра не говорит)."
+        )
+    # Since 7.42 every death shortens the next wait, down to 5 minutes: the game gives no exact time.
+    if kill and 0 <= clock - kill["clock"] < 660:
+        lines.append(
+            f"ROSHAN убит {'нашими' if kill['ours'] else 'врагами'} в {minute(kill['clock'])}. Вернётся не раньше чем "
+            "через 5 минут после этого и не позже чем через 11, точное время неизвестно."
+        )
+    return "\n".join(lines)
+
+
 def heroes_in_words(units):
     if not units:
         return "никого"
@@ -279,6 +342,11 @@ def story():
             text = "применил " + dota.ability_name(e["name"])
         elif e["kind"] == "item":
             text = "получил " + dota.items().get(e["name"].removeprefix("item_"), {}).get("dname", e["name"])
+        elif e["kind"] in ("roshan", "aegis"):
+            did = "Roshan убили" if e["kind"] == "roshan" else "Aegis взяли"
+            text = f"{did} {'свои' if e['ours'] else 'враги'}"
+        elif e["kind"] == "denied":
+            text = "Aegis уничтожен"
         else:
             text = f"счёт {e['score'][0]}:{e['score'][1]} (свои:враги)"
         sign, seconds = "-" if e["clock"] < 0 else "", abs(e["clock"])
@@ -318,7 +386,15 @@ def alert():
     # An even trade is no window: with half of the own team gone too, nobody is left to take it.
     if killed >= 3 and killed - lost >= 2 and state.get("alive") and ALL_T4 in fallen(theirs=True):
         return say(f"throne-{clock // 120}", f"Убили {killed}, а их трон открыт. Если не выкупаются, все бьют трон.")
-    death = next((e for e in reversed(journal["events"]) if e["kind"] == "death"), None)
+    aegis = latest("aegis")
+    if aegis:
+        since, until = clock - aegis["clock"], minute(aegis["clock"] + AEGIS)
+        if 0 <= since <= 30:
+            return say(f"aegis-{aegis['clock']}", f"Aegis у наших до {until}: идите ломать." if aegis["ours"]
+                       else f"Aegis у врагов до {until}: носителя придётся убить дважды.")
+        if not aegis["ours"] and AEGIS <= since <= AEGIS + 30:
+            return say(f"aegis-gone-{aegis['clock']}", "Aegis врагов больше нет: пять минут прошли.")
+    death = latest("death")
     if death and 0 <= clock - death["clock"] <= 60:
         parts, habit = [], None
         if death["ults"]:
@@ -569,6 +645,14 @@ def drafting():
 def choosing():
     """Whether a hero is still being chosen: the answer has seconds, not a minute."""
     return drafting() and str(game.get("phase", "")).removeprefix("DOTA_GAMERULES_STATE_") in PICKING
+
+
+def out_of_match():
+    """Whether the game has just said that no match is on the screen: the main menu (no stage at all), the draft, the
+    screen after the game. A silent game says nothing either way: screenshots work without the connection too."""
+    fresh = game and time.time() - game["received"] < 45
+    phase = str(game.get("phase", "")).removeprefix("DOTA_GAMERULES_STATE_")
+    return bool(fresh and phase not in ("PRE_GAME", "GAME_IN_PROGRESS"))
 
 
 def current():

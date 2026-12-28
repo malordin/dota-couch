@@ -239,6 +239,12 @@ dota.heroes = lambda: {"21": {"name": "npc_dota_hero_windrunner", "localized_nam
 gsi.journal.update(match="7", seen=time.time(), side="dire",
                    heroes={"npc_dota_hero_windrunner": 2, "npc_dota_hero_sniper": 3})
 assert live.evasive().endswith(": Windranger (Windrun)"), live.evasive()
+# Phantom Lancer's evasion lasts for the dash only: the coach sent the player for Monkey King Bar all game.
+dota.opendota = lambda name, *_: {"npc_dota_hero_windrunner": {"abilities": ["phantom_lancer_phantom_edge"]}}
+dota.abilities = lambda: {"phantom_lancer_phantom_edge": {"dname": "Phantom Rush", "attrib": [{"key": "evasion", "value": ["20%"]}]}}
+assert live.evasive() == "", live.evasive()
+dota.opendota = lambda name, *_: {"npc_dota_hero_windrunner": {"abilities": ["windrunner_windrun"]}}
+dota.abilities = lambda: {"windrunner_windrun": {"dname": "Windrun", "attrib": [{"key": "evasion_pct_tooltip", "value": "100%"}]}}
 dota.items = lambda: {"radiance": {"dname": "Radiance", "cost": 4700, "attrib": [{"key": "evasion", "value": "25"}]}}
 gsi.journal["gear"] = {"npc_dota_hero_windrunner": {"items": "Radiance, Phase Boots"}}
 assert live.evasive().endswith(": Windranger (Windrun, Radiance)"), "an item makes attacks miss too"
@@ -302,5 +308,35 @@ chat.reset("live")
 for respawn, thinking in ((20, "low"), (90, "medium")):
     gsi.game.update(state={"respawn": respawn}, received=time.time())
     assert live.death_question()[2] == thinking
+gsi.game.clear()
+
+# Roshan and the Aegis from the game's events: once each, the holder follows the killers unless it was snatched.
+gsi.journal.update(match="9", events=[], seen=time.time(), side="dire", news=None)
+happened = lambda *found: {"map": {"game_time": 1100, "clock_time": 1000}, "events": list(found)}
+killed = {"event_type": "roshan_killed", "game_time": 1090, "killed_by_team": "radiant", "killer_player_id": 1}
+picked = {"event_type": "aegis_picked_up", "game_time": 1095, "player_id": 0, "snatched": False}
+for _ in range(2):
+    gsi.objectives(happened(killed, picked, {"event_type": "tip", "game_time": 1096}), "9")
+assert [(e["kind"], e["clock"], e["ours"]) for e in gsi.journal["events"]] == [("roshan", 990, False), ("aegis", 995, False)]
+assert "Roshan убили враги" in gsi.story() and "Aegis взяли враги" in gsi.story(), gsi.story()
+gsi.game.update(state={"match": "9", "clock": 1000, "alive": True}, received=time.time())
+assert "у врагов: взят в 16:35, пропадёт в 21:35" in gsi.roshan() and "ROSHAN убит врагами в 16:30" in gsi.roshan(), gsi.roshan()
+assert gsi.alert()["text"].startswith("Aegis у врагов до 21:35"), gsi.alert()
+gsi.game["state"]["clock"] = 1300
+assert "AEGIS" not in gsi.roshan() and "пять минут прошли" in gsi.alert()["text"], gsi.alert()
+gsi.journal["events"] = []
+gsi.objectives(happened(killed, {**picked, "snatched": True}), "9")
+assert gsi.journal["events"][-1]["ours"], "snatched from the killers"
+gsi.game.clear()
+
+# A click in the main menu looked like a portrait and the program beeped: the game says there is no match on screen.
+assert not gsi.out_of_match(), "a silent game says nothing"
+for state, phase, out in ((None, "", True), ({"match": "9"}, "DOTA_GAMERULES_STATE_GAME_IN_PROGRESS", False),
+                          ({"match": "9"}, "DOTA_GAMERULES_STATE_PRE_GAME", False),
+                          ({"match": "9"}, "DOTA_GAMERULES_STATE_POST_GAME", True)):
+    gsi.game.update(state=state, received=time.time(), phase=phase)
+    assert gsi.out_of_match() is out, (state, phase)
+gsi.game.update(state=None, received=time.time() - 60, phase="")
+assert not gsi.out_of_match(), "old news"
 gsi.game.clear()
 print("OK: journal")
