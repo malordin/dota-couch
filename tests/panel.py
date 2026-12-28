@@ -60,6 +60,8 @@ assert panel.inventory(draw({}), icons) == (None, None)
 assert panel.owner(draw(full), panel.Abilities(kits))[0] is None
 assert panel.owner(shot, panel.Abilities({"axe": kits["axe"], "luna": kits["luna"]}))[0] is None
 assert panel.owner(shot, panel.Abilities({}))[0] is None
+# Many icons that fit the same spot are one ability on the panel, not three: such a hero doesn't win.
+assert panel.owner(shot, panel.Abilities({"invoker": [kits["lion"][0]] * 5}))[0] is None
 
 # Many heroes: a rough look picks who to compare properly.
 crowd = {**kits, **{f"hero{n}": [icon(128, 128) for _ in range(4)] for n in range(panel.MANY)}}

@@ -14,7 +14,9 @@ SCALES = (1.0, 0.95, 1.05, 0.9, 1.11, 0.85, 1.18, 0.8, 1.25)
 SLOT = (40, 29)  # an inventory slot
 PITCH = (44, 32)  # from one slot to the next
 ROUND = (149, 37)  # the neutral slot, from the corner of the first one to its centre
-FOUND, SURE, EMPTY = 0.62, 0.8, 9.0
+# A hero by abilities. On real frames the right one scored 0.84-0.95 and a wrong one up to 0.79 (cosmetics, cooldown
+# numbers, the grey of an enemy). Below it the clicked portrait or the printed name decides.
+FOUND, SURE, EMPTY = 0.82, 0.8, 9.0
 # A slot: taken outright from CLEAR, from LOW only well ahead of the next item.
 CLEAR, LOW, LEAD = 0.72, 0.42, 0.07
 SHORTLIST, BACKPACK = 40, 0.68
@@ -241,12 +243,23 @@ def middle(picture, scale, shrink=1):
 
 
 def ranked(region, templates, owners):
-    """Heroes by how well their best three icons are found, the best first: [(score, hero)]."""
+    """Heroes by how well their best three icons are found, each in its own place, the best first: [(score, hero)].
+
+    Places apart: a hero with many icons (Invoker) otherwise wins on three that fit one spot of another's panel.
+    """
+    fits = search(region, templates)
     per = {}
-    for hero, fit in zip(owners, search(region, templates).reshape(len(templates), -1).max(1)):
-        per.setdefault(hero, []).append(float(fit))
-    best = {hero: sorted(fits)[-3:] for hero, fits in per.items()}
-    return sorted(((sum(fits) / len(fits), hero) for hero, fits in best.items()), reverse=True)
+    for hero, one in zip(owners, fits):
+        at = int(one.argmax())
+        per.setdefault(hero, []).append((float(one.flat[at]), at % fits.shape[2]))
+    out = []
+    for hero, found in per.items():
+        taken = []
+        for fit, x in sorted(found, reverse=True):
+            if len(taken) < 3 and all(abs(x - other) > 0.7 * templates.shape[1] for _, other in taken):
+                taken.append((fit, x))
+        out.append((sum(fit for fit, _ in taken) / 3, hero))
+    return sorted(out, reverse=True)
 
 
 def owner(picture, abilities, scale=None):
@@ -256,9 +269,8 @@ def owner(picture, abilities, scale=None):
     """
     if not abilities.sized:
         return None, 0.0
-    scales = [1.0, 0.95, 1.05, 0.9, 1.11]
-    if scale:  # the inventory told it: tried first, and alone when there are too many heroes to try the rest
-        scales = [scale] if len(abilities.heroes) > MANY else [scale, *(s for s in scales if s != scale)]
+    # The inventory tells the scale. Without it several are tried, which costs seconds when no hero fits.
+    scales = [scale] if scale else [1.0, 0.95, 1.05, 0.9, 1.11]
     if len(abilities.heroes) > MANY:  # every hero there is: a rough look at half the size picks who to try
         small = np.stack([pixels(p.convert("L"), (17, 17)) for hero in abilities.heroes.values() for p in hero])
         near = ranked(middle(picture, 1.0, 2), small, abilities.owner)[:SHORTLIST // 4]
@@ -266,7 +278,7 @@ def owner(picture, abilities, scale=None):
     best = (None, 0.0, 0.0)
 
     def sure():
-        return best[1] >= SURE - 0.04 and best[2] >= 0.1
+        return best[1] >= FOUND and best[2] >= 0.1
 
     for scale in scales:
         region = middle(picture, scale)
