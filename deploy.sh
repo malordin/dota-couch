@@ -20,6 +20,8 @@ try:
 except Exception:
     print("no")')" != yes ] || return 0
     done
+    [ -z "$(docker compose ps -q --status running friends)" ] ||
+        [ "$(docker compose exec -T friends python friends.py busy)" != yes ] || return 0
     return 1
 }
 

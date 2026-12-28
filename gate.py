@@ -192,6 +192,10 @@ def make_app(
     secret = load_secret(os.getenv("GATE_DATA", "/data") if data_dir is None else data_dir)
     act_dir = (os.getenv("ACTIVITY_DIR", "") if activity_dir is None else activity_dir).strip()
     act_path = Path(act_dir) / "activity.json" if act_dir else None
+    # Friends the owner let in from the profile: the owner's app writes the list, the gate only reads it.
+    friends_path = Path(act_dir) / "friends.json" if act_dir else None
+    pending_path = Path(act_dir) / "pending.json" if act_dir else None
+    friends_url = os.getenv("FRIENDS_URL", "http://friends-inner").rstrip("/")
 
     states = {}
     used_nonces = {}
@@ -218,6 +222,35 @@ def make_app(
                 save_activity()
         except Exception as e:
             print("Activity init failed:", type(e).__name__)
+
+    def members():
+        """Who may come in right now and where each one's app is: the fixed pair and the friends let in since."""
+        try:
+            listed = json.loads(friends_path.read_text())
+            added = {int(aid): f"{friends_url}:{int(x['port'])}" for aid, x in listed.items()}
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            added = {}
+        return {**added, **user_map}
+
+    def ask_to_join(account_id):
+        """A stranger who proved a Steam account waits in the owner's profile for a yes."""
+        if pending_path is None:
+            return False
+        try:
+            try:
+                waiting = json.loads(pending_path.read_text())
+            except (OSError, ValueError):
+                waiting = {}
+            waiting[str(account_id)] = int(time.time())
+            # Anyone with a Steam account can get here: only the latest ones are kept.
+            waiting = dict(sorted(waiting.items(), key=lambda x: x[1])[-20:])
+            tmp = pending_path.with_name(pending_path.name + ".tmp")
+            tmp.write_text(json.dumps(waiting))
+            os.replace(tmp, pending_path)
+            return True
+        except Exception as e:
+            print("Join request failed:", type(e).__name__)
+            return False
 
     def record_activity(account_id, kind=None, *, match=None, hero=None, won=None, name=None, visit=False):
         if act_path is None or not account_id:
@@ -379,12 +412,16 @@ def make_app(
             valid = False
         if not valid:
             return auth_failed()
-        if account_id not in user_map:
+        if account_id not in members():
+            asked = ask_to_join(account_id)
             return clear_state(
                 page(
                     "Доступ закрыт - Dota Coach",
-                    "Доступ закрыт",
-                    f"<p>Твой Steam Account ID:</p><p><code>{account_id}</code></p><p>Отправь это число владельцу сервера, чтобы он добавил тебя.</p>",
+                    "Заявка отправлена" if asked else "Доступ закрыт",
+                    f"<p>Твой Steam Account ID:</p><p><code>{account_id}</code></p>"
+                    + ("<p>Владелец сервера увидит заявку у себя в профиле. Когда подтвердит, войди ещё раз.</p>"
+                       '<a class="btn" href="/auth/login">Войти ещё раз</a>' if asked
+                       else "<p>Отправь это число владельцу сервера, чтобы он добавил тебя.</p>"),
                     status_code=403,
                 )
             )
@@ -413,7 +450,7 @@ def make_app(
         down = False
         if token and len(token) <= 128 and token.isascii() and req.headers.get("x-coach") == "1":
             headers = {"host": bhost, "x-coach": "1", "x-token": token}
-            for backend in set(user_map.values()):
+            for backend in set(members().values()):
                 try:
                     # An empty log: writes nothing, and only the right backend accepts it.
                     answer = await backend_client().post(backend + "/live/log", content=b"", headers=headers)
@@ -437,7 +474,7 @@ def make_app(
         last_403 = None
         had_error = False
         tried = set()
-        for aid, backend in user_map.items():
+        for aid, backend in members().items():
             if backend in tried:
                 continue
             tried.add(backend)
@@ -578,7 +615,8 @@ def make_app(
             return await machine_proxy(req, MAX_GSI_BODY)
 
         account_id = verify_session(req.cookies.get("__Host-session", ""), secret)
-        if account_id is None or account_id not in user_map:
+        users_now = members()
+        if account_id is None or account_id not in users_now:
             if req.method == "GET" and path == "/":
                 wanted = "/?" + req.url.query
                 login = "/auth/login" + ("?next=" + quote(wanted, safe="") if PAGE.fullmatch(wanted) else "")
@@ -589,7 +627,7 @@ def make_app(
                 )
             return PlainTextResponse("Unauthorized", 401, headers={**SECURITY_HEADERS, "Cache-Control": "no-store"})
 
-        return await user_proxy(req, user_map[account_id], account_id)
+        return await user_proxy(req, users_now[account_id], account_id)
 
     async def app(scope, receive, send):
         if scope["type"] == "lifespan":

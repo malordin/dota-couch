@@ -6,7 +6,7 @@ import httpx
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 from starlette.concurrency import run_in_threadpool
-from replay import ACCOUNT, ME, DATA, store, job
+from replay import ACCOUNT, ME, DATA, store, job, opendota
 
 STATE = DATA / "sync-state.json"
 status = {
@@ -662,6 +662,70 @@ def read_activity():
     return {"accounts": accounts}
 
 
+def shared(name):
+    """A file of the folder the gate and the owner's app share. None where there is no such folder: not the owner."""
+    folder = os.getenv("ACTIVITY_DIR", "").strip()
+    return Path(folder) / name if folder else None
+
+
+def listed_in(path):
+    try:
+        found = json.loads(path.read_text())
+    except (OSError, ValueError):
+        return {}
+    return found if isinstance(found, dict) else {}
+
+
+def steam_name(account):
+    try:
+        return opendota(f"player-{account}.json", f"players/{account}", 7)["profile"]["personaname"]
+    except Exception:
+        return None  # the number alone is enough to let somebody in
+
+
+def friends_view():
+    friends = listed_in(shared("friends.json"))
+    waiting = listed_in(shared("pending.json"))
+    return {
+        "pending": [{"account": int(a), "name": steam_name(a), "at": at}
+                    for a, at in sorted(waiting.items(), key=lambda x: -x[1]) if a not in friends and a.isdigit()],
+        "friends": [{"account": int(a), "name": steam_name(a)} for a in friends],
+    }
+
+
+def let_in(account, yes):
+    """Adds a friend with a port of their own, or takes the access away. Their data stays on the disk."""
+    path, waiting_path = shared("friends.json"), shared("pending.json")
+    friends, waiting = listed_in(path), listed_in(waiting_path)
+    key = str(account)
+    if yes and key not in friends:
+        taken = {x.get("port") for x in friends.values()}
+        friends[key] = {"port": next(p for p in range(8801, 8900) if p not in taken)}
+    elif not yes:
+        friends.pop(key, None)
+    waiting.pop(key, None)
+    store(path, friends)
+    store(waiting_path, waiting)
+
+
+async def friends_route(req):
+    if not shared("friends.json"):
+        return Response(status_code=404)
+    if req.method == "POST":
+        if req.headers.get("x-coach") != "1":
+            return Response(status_code=403)
+        try:
+            body = await req.json()
+            account, yes = body["account"], body["approve"]
+            # A whole number only: it names a folder and goes into an address.
+            if type(account) is not int or not 0 < account < 2**32 or type(yes) is not bool:
+                raise ValueError
+        except (ValueError, KeyError, TypeError):
+            return JSONResponse({"error": "Нужны account и approve"}, 400)
+        await run_in_threadpool(let_in, account, yes)
+    return JSONResponse(await run_in_threadpool(friends_view), headers={"Cache-Control": "no-store"})
+
+
 async def activity_route(req):
     try:
         data = await run_in_threadpool(read_activity)
@@ -955,6 +1019,7 @@ def install(app, load):
     )
     app.router.routes.insert(0, Route("/personal/limits", limits_route))
     app.router.routes.insert(0, Route("/personal/activity", activity_route))
+    app.router.routes.insert(0, Route("/personal/friends", friends_route, methods=["GET", "POST"]))
     for f in DATA.glob("*.ai"):
         try:
             cut = json.loads(f.read_text())["state"] in ("queued", "running")

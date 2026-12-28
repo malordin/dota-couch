@@ -20,6 +20,7 @@ from starlette.applications import Starlette
 from starlette.routing import Route
 
 import coach
+import friends
 import gate
 import server
 
@@ -532,6 +533,68 @@ async def main():
             assert (
                 await c.post("/gsi", headers={"Content-Type": "application/json"}, content=json.dumps({"auth": {"token": "tok-u2"}}).encode())
             ).status_code == 200
+
+    # A stranger asks to join, the owner says yes in the profile, the same account gets in; a no takes it away.
+    with tempfile.TemporaryDirectory() as tmp:
+        shared = Path(tmp) / "shared"
+        join_app = gate.make_app(
+            public_url=PUBLIC, proxy_ip=PROXY_IP, allowed_net="192.168.0.0/24",
+            users=f"{USER1}=http://u1:8765", backend_host=BACKEND_HOST, data_dir=tmp, activity_dir=str(shared),
+            backend_transport=httpx.MockTransport(
+                lambda request: httpx.Response(200, json={"backend": f"{request.url.host}:{request.url.port}"})),
+            steam_transport=httpx.MockTransport(steam_handler),
+        )
+        os.environ["ACTIVITY_DIR"] = str(shared)
+        coach.steam_name = lambda account: "кореш"
+        owner = Starlette(routes=[Route("/personal/friends", coach.friends_route, methods=["GET", "POST"])])
+        try:
+            async with make_client(join_app, PROXY_IP) as c, httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=owner), base_url="http://coach") as boss:
+                r, _, _ = await login_flow(c, STRANGER, "n-ask")
+                assert r.status_code == 403 and "Заявка отправлена" in r.text
+                seen = (await boss.get("/personal/friends")).json()
+                assert [x["account"] for x in seen["pending"]] == [STRANGER] and not seen["friends"]
+                assert (await boss.post("/personal/friends", json={"account": STRANGER, "approve": True})).status_code == 403
+                for wrong in ({"account": "1/../x", "approve": True}, {"account": STRANGER, "approve": "no"}):
+                    r = await boss.post("/personal/friends", json=wrong, headers={"X-Coach": "1"})
+                    assert r.status_code == 400, wrong
+                r = await boss.post("/personal/friends", json={"account": STRANGER, "approve": True}, headers={"X-Coach": "1"})
+                assert r.json()["pending"] == [] and r.json()["friends"] == [{"account": STRANGER, "name": "кореш"}]
+                assert json.loads((shared / "friends.json").read_text()) == {str(STRANGER): {"port": 8801}}
+
+                r, _, _ = await login_flow(c, STRANGER, "n-let-in")
+                assert r.status_code == 303
+                cookie = r.cookies.get("__Host-session")
+                r = await c.get("/api/library", cookies={"__Host-session": cookie})
+                assert r.json()["backend"] == "friends-inner:8801", "a friend has an app of their own"
+                await boss.post("/personal/friends", json={"account": STRANGER, "approve": False}, headers={"X-Coach": "1"})
+                r = await c.get("/api/library", cookies={"__Host-session": cookie})
+                assert r.status_code == 401, "access taken away at once"
+        finally:
+            os.environ.pop("ACTIVITY_DIR", None)
+
+    # The service follows the list: starts who is new, stops who is gone.
+    stopped, started = [], []
+
+    class Process:
+        def __init__(self, account):
+            self.account = account
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            stopped.append(self.account)
+
+        def wait(self, timeout):
+            pass
+
+    friends.start = lambda account, port: started.append((account, port)) or Process(account)
+    running = {}
+    friends.follow(running, {5: 8801})
+    friends.follow(running, {5: 8801})
+    friends.follow(running, {6: 8802})
+    assert started == [(5, 8801), (6, 8802)] and stopped == [5] and list(running) == [6]
 
 
 asyncio.run(main())

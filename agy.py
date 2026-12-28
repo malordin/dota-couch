@@ -146,7 +146,7 @@ def ensure_config():
     cfg_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     store(
         cfg_dir / "mcp_config.json",
-        {"mcpServers": {"dota": {"disabled": False, "serverUrl": "http://127.0.0.1:8765/mcp"}}},
+        {"mcpServers": {"dota": {"disabled": False, "serverUrl": f"http://127.0.0.1:{os.getenv('LISTEN_PORT', '8765')}/mcp"}}},
     )
     cli_dir = HOME / ".gemini" / "antigravity-cli"
     cli_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

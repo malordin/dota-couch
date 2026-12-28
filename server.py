@@ -28,7 +28,7 @@ host = os.getenv("HOST_IP", "192.168.0.5")
 allowed = parse_networks(os.getenv("ALLOWED_NET", "192.168.0.0/24"))
 denied = parse_denied(os.getenv("DENY_IP", ""))
 public = host + ":" + os.getenv("HOST_PORT", "8765")
-port = 8765
+port = int(os.getenv("LISTEN_PORT", "8765"))  # the friends' processes share a container: see friends.py
 server = FastMCP(
     "dota-coach",
     stateless_http=True,
@@ -242,7 +242,7 @@ async def local_only(req, call_next):
     if (
         not req.client
         or not local(req.client.host)
-        or req.headers.get("host") not in (public, "127.0.0.1:8765")
+        or req.headers.get("host") not in (public, f"127.0.0.1:{port}")
         or req.headers.get("origin") not in (None, "http://" + public)
     ):
         log.warning(

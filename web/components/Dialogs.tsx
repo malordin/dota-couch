@@ -35,6 +35,9 @@ type ActivityAccount = {
 
 const MONTHS = ["янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек"];
 
+type Friend = { account: number; name: string | null };
+type Friends = { pending: Friend[]; friends: Friend[] };
+
 function localWhen(ts: number) {
   const d = new Date(ts * 1000);
   const now = new Date();
@@ -161,6 +164,9 @@ export function Profile({
   const [switching, setSwitching] = useState(false);
   const [modelError, setModelError] = useState("");
   const [activity, setActivity] = useState<ActivityAccount[] | null>(null);
+  // Null where the server has no such thing: everybody but the owner.
+  const [friends, setFriends] = useState<Friends | null>(null);
+  const [friendError, setFriendError] = useState("");
 
   useEffect(() => {
     const ac = new AbortController();
@@ -205,8 +211,30 @@ export function Profile({
       })
       .catch(() => {});
 
+    fetch("/personal/friends", { signal: ac.signal })
+      .then((r) => (r.ok ? (r.json() as Promise<Friends>) : null))
+      .then((data) => {
+        if (!ac.signal.aborted) setFriends(data);
+      })
+      .catch(() => {});
+
     return () => ac.abort();
   }, []);
+
+  const letIn = async (account: number, approve: boolean) => {
+    setFriendError("");
+    try {
+      const r = await fetch("/personal/friends", {
+        method: "POST",
+        headers: { "X-Coach": "1", "Content-Type": "application/json" },
+        body: JSON.stringify({ account, approve }),
+      });
+      if (r.ok) setFriends((await r.json()) as Friends);
+      else setFriendError("Не получилось, попробуй ещё раз");
+    } catch {
+      setFriendError("Сервер недоступен");
+    }
+  };
 
   const pickModel = async (provider: "astra" | "gemini") => {
     if (!model || switching || model.provider === provider) return;
@@ -407,10 +435,45 @@ export function Profile({
         </section>
       )}
 
+      {friends !== null && (
+        <section id="friends" className="mt-4 grid gap-2 border-t border-line pt-4">
+          <h3 className="font-semibold">Кто просится и кого пустил</h3>
+          {!friends.pending.length && !friends.friends.length && (
+            <p className="text-[14px] text-dim">Заявок нет. Кореш заходит по ссылке через Steam, и заявка появляется тут.</p>
+          )}
+          {friends.pending.map((f) => (
+            <div key={f.account} className="flex flex-wrap items-center gap-2 text-[14px]">
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+                {f.name || "ID " + f.account} <span className="text-dim">просится</span>
+              </span>
+              <button type="button" className="btn btn-primary" onClick={() => letIn(f.account, true)}>
+                Пустить
+              </button>
+              <button type="button" className="btn" onClick={() => letIn(f.account, false)}>
+                Отклонить
+              </button>
+            </div>
+          ))}
+          {friends.friends.map((f) => (
+            <div key={f.account} className="flex flex-wrap items-center gap-2 text-[14px]">
+              <span className="min-w-0 flex-1 [overflow-wrap:anywhere]">{f.name || "ID " + f.account}</span>
+              <button
+                type="button"
+                className="btn"
+                onClick={() => confirm("Убрать доступ для " + (f.name || f.account) + "?") && letIn(f.account, false)}
+              >
+                Убрать
+              </button>
+            </div>
+          ))}
+          {friendError && <p className="text-[13px] text-bad">{friendError}</p>}
+        </section>
+      )}
+
       {activity !== null && (
         <section className="mt-4 border-t border-line pt-4">
           <details>
-          <summary className="font-semibold">Кореш</summary>
+          <summary className="font-semibold">Что делали кореша</summary>
           <div className="mt-2">
           {activity.length === 0 ? (
             <p className="text-[14px] text-dim">Ещё не заходил с тех пор, как включили учёт</p>

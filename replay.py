@@ -7,7 +7,8 @@ from starlette.routing import Route, Mount
 from starlette.staticfiles import StaticFiles
 from starlette.concurrency import run_in_threadpool
 
-DATA = Path("/data")
+# A friend's process gets a folder of its own: see friends.py.
+DATA = Path(os.getenv("DATA_DIR", "/data"))
 # Whose matches these are. Set in .env, never in the code.
 ACCOUNT = int(os.getenv("DOTA_ACCOUNT_ID") or 0)
 ME = "@me"  # asks for the hero of that account
