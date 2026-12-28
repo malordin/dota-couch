@@ -125,6 +125,12 @@ enum Launch {
     NoDota,
 }
 
+/// Whether this localconfig.vdf is the one to look at: the signed-in account's, or anyone's while nobody is signed
+/// in. Others that ever used this computer may well lack the option, and that is none of the coach's business.
+fn signed_in(file: &Path, account: u32) -> bool {
+    account == 0 || file.ends_with(format!("userdata/{account}/config/localconfig.vdf"))
+}
+
 /// Looks for Dota's launch options in an account's localconfig.vdf. Nothing but the one line changes: the file
 /// holds all the rest of the player's Steam settings.
 fn launch_option(vdf: &str) -> Launch {
@@ -430,6 +436,14 @@ mod tests {
         assert_eq!(launch_option(&added), Launch::There);
         assert_eq!(launch_option(&local_config(&line(""))), Launch::Add(local_config(&line("-gamestateintegration"))));
         assert_eq!(launch_option("\"UserLocalConfigStore\"\n{\n}\n"), Launch::NoDota);
+    }
+
+    #[test]
+    fn only_the_signed_in_account_is_looked_at() {
+        let file = |account: &str| Path::new("Steam/userdata").join(account).join("config/localconfig.vdf");
+        assert!(signed_in(&file("123"), 123));
+        assert!(!signed_in(&file("1234"), 123));
+        assert!(signed_in(&file("1234"), 0));
     }
 
     #[test]

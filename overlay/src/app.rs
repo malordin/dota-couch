@@ -188,10 +188,15 @@ fn connect_dota(url: &str, token: &str, may_ask: bool) -> (String, bool) {
         }
     }
 
-    // One for every account that has signed in on this computer.
+    // Steam has a folder for every account that has ever signed in on this computer, and keeps the current one's
+    // number in the registry.
+    let mut account = 0u32;
+    let into = (&mut account as *mut u32).cast();
+    steam_value(r"Software\Valve\Steam\ActiveProcess", "ActiveUser", RRF_RT_REG_DWORD, into, 4);
     let accounts: Vec<PathBuf> = std::fs::read_dir(steam.join("userdata"))
         .map(|found| found.flatten().map(|folder| folder.path().join("config/localconfig.vdf")).collect())
         .unwrap_or_default();
+    let accounts: Vec<PathBuf> = accounts.into_iter().filter(|file| crate::signed_in(file, account)).collect();
     let look = || {
         accounts
             .iter()

@@ -42,8 +42,8 @@
 <header><button id="back">← Назад</button> Настройки окна</header>
 
 <h2>Связь с Dota</h2>
-<button class="wide" id="connect">Настроить Dota</button>
-<p class="dim" id="connect_news">Кладёт файл связи в папку игры и добавляет параметр запуска. При запуске программа делает это сама.</p>
+<div class="row"><b id="link">Проверяю…</b><button id="connect">Настроить Dota</button></div>
+<p class="dim" id="connect_news"></p>
 
 <h2>Что снимается</h2>
 <button class="main wide capture">Выбрать области на экране</button>
@@ -146,8 +146,15 @@ function state(s) {
   draw();
 }
 function connected(text) {
+  // ponytail: told apart by the words connect_dota (app.rs) ends with; give it a flag if it gets more outcomes.
+  const ready = /Параметр запуска (стоит|добавил)/.test(text);
+  const restart = ready && text.includes("Перезапусти Dota");
+  $("link").textContent = !ready ? "✗ Dota не настроена" : restart ? "✓ Настроена, перезапусти Dota" : "✓ Dota настроена";
+  $("link").style.color = !ready ? "#ff8a72" : restart ? "#ffb347" : "#46d69a";
+  $("connect").textContent = ready ? "Проверить" : "Настроить Dota";
+  $("connect").classList.toggle("main", !ready);
   $("connect").disabled = false;
-  $("connect_news").textContent = text;
+  $("connect_news").textContent = ready ? "" : text; // what is wrong and what to do about it
 }
 function frame(url) {
   $("problem").textContent = "";
@@ -242,7 +249,9 @@ $("url").onchange = (e) => { config.url = e.target.value.trim(); save(); };
 
 $("connect").onclick = () => {
   $("connect").disabled = true;
-  $("connect_news").textContent = "Настраиваю…";
+  $("link").textContent = "Проверяю…";
+  $("link").style.color = "";
+  $("connect_news").textContent = "";
   send({ cmd: "dota" });
 };
 $("back").onclick = () => send({ cmd: "back" });
