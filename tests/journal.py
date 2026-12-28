@@ -49,6 +49,27 @@ assert play({"clock": 10}, {"clock": 11, "cooldown": 80}, {"clock": 14, "cooldow
 ] == {"clock": 11, "kind": "cast", "name": "beastmaster_primal_roar"}, "a cooldown starting is a cast"
 assert "Primal Roar" in gsi.story()
 
+# While a hero is being chosen the coach runs without tools and reads the screenshot itself.
+asked, real_answer = {}, chat.answer
+chat.answer = lambda *args, **options: asked.update(options)
+for phase, quick in (("HERO_SELECTION", True), ("GAME_IN_PROGRESS", False)):
+    gsi.game.update(state=None, received=time.time(), phase="DOTA_GAMERULES_STATE_" + phase)
+    live.converse("Кого брать?", [], None)
+    assert (asked["guide"] == live.PICK_GUIDE, asked["look"] is None, asked["tools"] == ()) == (quick, quick, quick), phase
+gsi.game.clear()
+chat.answer = real_answer
+assert chat.CITED.sub(
+    lambda found: found[1] or "", "Работает. ([liquipedia.net](https://liquipedia.net/dota2/Root?a=1)) Бери [Force Staff](https://x.y/z)."
+) == "Работает. Бери Force Staff."
+
+# An ultimate kept ready is said with how long; a stun does not restart the count, a press ends it.
+play({"clock": 100}, {"clock": 140, "stunned": True}, {"clock": 170})
+gsi.game.update(state=gsi.summarize(payload(170)), received=time.time())
+assert "готов и не нажат уже 1 мин 10 с" in gsi.unpressed(), gsi.unpressed()
+play({"clock": 100}, {"clock": 170, "cooldown": 90})
+assert gsi.unpressed() == "", "pressed: nothing is waiting"
+gsi.game.update(state=None, received=0.0)
+
 # Blink pressed to jump in, death four seconds later: it was ready before that, but it was used.
 ticks = [payload(c) for c in range(20, 26)] + [payload(26, alive=False)]
 for tick, cooldown in zip(ticks, [0, 0, 0, 11, 10, 9, 8]):
@@ -200,8 +221,86 @@ assert "--no-session" in chat.command("x", "y", ()), "no session to pile up"
 chat.reset("live")
 
 # The model sees only the start of an item's description: what it dispels has to survive the cut.
-manta = {"dname": "Manta Style", "cost": 4550, "abilities": [{"description": "x" * 200 + " Dispel Type: Basic Dispel"}]}
-dota.items = lambda: {"manta": manta, "dust": {"dname": "Dust of Appearance", "cost": 80, "dispellable": "Yes"}}
+manta = {"dname": "Manta Style", "cost": 4550, "abilities": [{"description": "x" * 200 + " Dispel Type: Basic Dispel"}],
+         "components": ["yasha", "dust"]}
+dota.items = lambda: {"manta": manta, "dust": {"dname": "Dust of Appearance", "cost": 80, "dispellable": "Yes"},
+                      "recipe_manta": {"cost": 100}}
 dota.neutrals = lambda: []
 assert "[даёт обычное развеивание]" in dota._build_catalog() and "[эффект снимается развеиванием]" in dota._build_catalog()
+assert "(из yasha, Dust of Appearance, рецепт 100)" in dota._build_catalog(), "recipes come from the current patch"
+
+# Windrun went unnoticed until the player bought the answer himself: the facts name who makes attacks miss.
+dota.opendota = lambda name, *_: {"npc_dota_hero_windrunner": {"abilities": ["windrunner_windrun", "clinkz_strafe"]}}
+dota.abilities = lambda: {
+    "windrunner_windrun": {"dname": "Windrun", "attrib": [{"key": "evasion_pct_tooltip", "value": "100%"}]},
+    "clinkz_strafe": {"dname": "Strafe", "attrib": [{"key": "blind_pct", "value": "0"}]},
+}
+dota.heroes = lambda: {"21": {"name": "npc_dota_hero_windrunner", "localized_name": "Windranger"}}
+gsi.journal.update(match="7", seen=time.time(), side="dire",
+                   heroes={"npc_dota_hero_windrunner": 2, "npc_dota_hero_sniper": 3})
+assert live.evasive().endswith(": Windranger (Windrun)"), live.evasive()
+dota.items = lambda: {"radiance": {"dname": "Radiance", "cost": 4700, "attrib": [{"key": "evasion", "value": "25"}]}}
+gsi.journal["gear"] = {"npc_dota_hero_windrunner": {"items": "Radiance, Phase Boots"}}
+assert live.evasive().endswith(": Windranger (Windrun, Radiance)"), "an item makes attacks miss too"
+
+# The game sends when the buyback returns, not how long is left: 88 minutes were told it was not there.
+tick = payload(4678)
+tick["map"]["game_time"], tick["hero"]["buyback_cooldown"] = 4908, 5387
+assert gsi.summarize(tick)["buyback_cooldown"] == 479
+tick["map"]["game_time"] = 5403
+assert gsi.summarize(tick)["buyback_cooldown"] == 0, "it came back"
+tick["items"] = {"slot0": {"name": "item_blink"}, "slot7": {"name": "item_dust"}}
+assert (gsi.summarize(tick)["items"], gsi.summarize(tick)["backpack"]) == (["item_blink", "item_dust"], ["item_dust"])
+
+# The Aegis brings the hero back: no death, and no question about one.
+old = {**gsi.summarize(payload(100)), "items": ["item_aegis"]}
+assert not gsi.died(old, {**old, "alive": False}), "the Aegis"
+assert gsi.died(old, {**old, "alive": False, "deaths": 1}), "a real death with the Aegis still in the slot"
+
+# A short ultimate is also the way out: holding it is no mistake.
+play({"clock": 100}, {"clock": 170})
+gsi.game.update(state=gsi.summarize(payload(170)), received=time.time())
+dota.cooldown = lambda key: 30
+assert gsi.unpressed() == ""
+dota.cooldown = lambda key: 90
+gsi.game.clear()
+
+# One T4 of two is not an open throne, and an open one with three of them dead is where the game ends.
+gsi.journal.update(match="8", events=[], seen=time.time(), side="dire", heroes={}, news=None)
+base = [{"unitname": "npc_dota_goodguys_fort"}, {"unitname": "npc_dota_badguys_fort"}, {"unitname": "npc_dota_goodguys_tower4"}]
+gsi.map_now.update(match="", kills=[])
+gsi.look_at_map({"map": {"clock_time": 2400, "dire_score": 10}, "minimap": {str(n): x for n, x in enumerate(base)}}, "8")
+gsi.game.update(state={"match": "8", "clock": 2400, "alive": True}, received=time.time())
+text = gsi.seen_on_map()
+assert "одна из двух T4" in text and "ОТКРЫТ" not in text.split("НАШ")[0] and "У нас мегакрипы" in text, text
+gsi.look_at_map({"map": {"clock_time": 2420, "dire_score": 13}, "minimap": {str(n): x for n, x in enumerate(base[:2])}}, "8")
+gsi.game.update(state={"match": "8", "clock": 2420, "alive": True, "gold": 9000, "buyback_cost": 3000, "buyback_cooldown": 0},
+                received=time.time())
+assert "ТРОН ВРАГОВ ОТКРЫТ" in gsi.seen_on_map(), gsi.seen_on_map()
+assert "все бьют трон" in gsi.alert()["text"], gsi.alert()
+gsi.map_now["kills"] = [(2400, 10, 5), (2420, 13, 8)]
+assert "трон" not in gsi.alert()["text"], "three for three is no window"
+gsi.map_now["kills"] = []
+assert "лежит 6000 золота" in gsi.alert()["text"], gsi.alert()
+gsi.game["state"]["alive"] = False
+assert gsi.alert() is None, "nothing to buy a fight with while dead"
+
+# The same purchase told for ten minutes is named to the model; a fresh one or a bought one is not.
+told = lambda *ages: chat.store(chat.DATA / "live.chat", [
+    {"role": "coach", "text": "КУПИТЬ: Radiance, не хватает 5", "at": int(time.time()) - age} for age in ages])
+gsi.game.clear()
+told(600, 300, 0)
+assert "«Radiance»" in live.repeated(), live.repeated()
+told(120, 60, 0)
+assert live.repeated() == "", "saving up for two minutes is normal"
+told(600, 300, 0)
+gsi.game.update(state={"items": ["item_radiance"], "stash": []}, received=time.time())
+assert live.repeated() == "", "bought"
+chat.reset("live")
+
+# After a late death there is time to read a plan; an early one stays short.
+for respawn, thinking in ((20, "low"), (90, "medium")):
+    gsi.game.update(state={"respawn": respawn}, received=time.time())
+    assert live.death_question()[2] == thinking
+gsi.game.clear()
 print("OK: journal")

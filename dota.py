@@ -28,6 +28,30 @@ def ability_name(key):
     return (abilities().get(key) or {}).get("dname") or key
 
 
+MISS = re.compile("evasion|miss_chance|miss_rate|blind_pct")
+
+
+def evasion(unit):
+    """The hero's abilities that make attacks miss, told by the attribute names of the game constants."""
+    kits, every = opendota("hero_abilities.json", "constants/hero_abilities", 7), abilities()
+    return [
+        every[key].get("dname") or key
+        for key in (kits.get(unit) or {}).get("abilities", [])
+        if any(MISS.search(x.get("key", "")) and re.search("[1-9]", str(x.get("value")))
+               for x in (every.get(key) or {}).get("attrib", []))
+    ]
+
+
+def evasive_items(gear):
+    """Which of these items (in-game names, comma separated) make attacks miss: Radiance and Butterfly are no ability."""
+    found = set(gear.split(", "))
+    return [
+        x["dname"] for x in items().values()
+        if x.get("dname") in found
+        and any(a.get("key") in ("evasion", "bonus_evasion") and re.match("[1-9]", str(a.get("value"))) for a in x.get("attrib") or [])
+    ]
+
+
 def cooldown(key):
     """Base cooldown of an ability at its highest level, 0 if unknown."""
     value = (abilities().get(key) or {}).get("cd") or 0
@@ -236,8 +260,16 @@ def catalog():
 
 def _build_catalog():
     shop = items()
+    # Recipes change with patches: from memory the model sent the player to buy a part that is no longer one.
+    def parts(name, item):
+        named = [shop.get(p, {}).get("dname") or p for p in item.get("components") or []]
+        # The recipe is no component: without its price the model guessed what an upgrade costs, and guessed wrong.
+        recipe = shop.get("recipe_" + name, {}).get("cost")
+        return ", ".join(named + ([f"рецепт {recipe}"] if recipe else []))
+
+    # Late game items lose what matters in a short cut: that Abyssal Blade goes through BKB came after the 110th letter.
     bought = sorted(
-        (x["dname"], x["cost"], effects(x, 110) + dispel(x))
+        (x["dname"], x["cost"], effects(x, 280 if x["cost"] >= 2800 else 110) + dispel(x) + (f" (из {parts(name, x)})" if x.get("components") else ""))
         for name, x in shop.items()
         if x.get("cost") and x.get("dname") and not name.startswith("recipe")
     )

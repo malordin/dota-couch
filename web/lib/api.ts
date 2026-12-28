@@ -280,8 +280,12 @@ export type LiveState = {
   /** The unprompted answer as far as it is written. */
   draft?: string;
   /** What the window over the game last let the coach see. */
+  /** Changes with every new build of the page. */
+  web?: string;
   /** Heroes are being picked. */
   picking?: boolean;
+  /** A hero can still be taken: the coach answers in seconds. */
+  choosing?: boolean;
   /** The enemies and how many seconds ago their items were last seen, null for never. */
   gear?: { hero: string; ago: number | null }[];
   /** Screenshots the Windows program sent by itself, the newest last, with what became of each. */

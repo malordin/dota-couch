@@ -62,20 +62,32 @@ def every_hero():
     return panel.Abilities(dota.ability_icons())
 
 
-def look_at_panel(picture, slot, playing):
+def own_gear():
+    """(the player's hero, the items the game itself says it has), or nothing when the game is silent."""
+    state, age = current()
+    if not state or age >= 45:
+        return "", set()
+    return state["hero"], {x.removeprefix("item_") for slot in ("items", "stash", "neutral") for x in state[slot]}
+
+
+def look_at_panel(picture, slot, playing, own=("", set())):
     """(whose panel it is or None, the items in its slots or None), by the game's own icons.
 
-    The abilities tell the hero even when it is dead and its name is gone. playing narrows it to this match; a portrait
-    read before and then all heroes are the next tries.
+    The abilities tell the hero even when it is dead and its name is gone. playing narrows it to this match; the player's
+    own items, a portrait read before and then all heroes are the next tries.
     """
     image = Image.open(io.BytesIO(picture)).convert("RGB")
     items, scale = panel.inventory(image, icons())
     kits = dota.ability_icons()
-    unit = (
-        panel.owner(image, panel.Abilities({u: kits[u] for u in playing if u in kits}), scale)[0]
-        or unit_at(slot)
-        or panel.owner(image, every_hero(), scale)[0]
-    )
+    unit = panel.owner(image, panel.Abilities({u: kits[u] for u in playing if u in kits}), scale)[0]
+    if not unit:
+        # A click on an enemy out of sight leaves the own hero on the panel, and cooldown numbers can hide the
+        # abilities: the own items must never be written down as that enemy's.
+        # Three of three, or four with one misread: fewer and a lane opponent's starting items look like the own ones.
+        extra, same = set(items or []) - own[1], set(items or []) & own[1]
+        if len(extra) <= 1 and len(same) >= 3 + len(extra):
+            return own[0], items
+        unit = unit_at(slot) or panel.owner(image, every_hero(), scale)[0]
     return unit, items
 
 
@@ -155,7 +167,7 @@ async def read(kind, picture, slot=None):
     if kind == "tab":
         text = await chat.once(READ_TAB + ("\n\n" + who if who else ""), [("jpg", picture)])
     else:
-        unit, found = await run_in_threadpool(look_at_panel, picture, slot, list(journal.get("heroes") or {}))
+        unit, found = await run_in_threadpool(look_at_panel, picture, slot, list(journal.get("heroes") or {}), own_gear())
         if unit:
             name = next((x["localized_name"] for x in dota.heroes().values() if x["name"] == unit), "?")
         else:

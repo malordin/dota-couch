@@ -172,7 +172,7 @@ async def check_test_shot():
 
 # The icons come from the CDN: here the panel is read by a stand-in, tests/panel.py checks the real reading.
 real_read, real_look = screen.read, screen.look_at_panel
-screen.look_at_panel = lambda picture, slot, playing: (None, None)
+screen.look_at_panel = lambda *_: (None, None)
 asyncio.run(check_test_shot())
 
 
@@ -187,9 +187,9 @@ async def check_read():
     chat.once = once
     dota.heroes = lambda: {"76": {"name": "npc_dota_hero_obsidian_destroyer", "localized_name": "Outworld Devourer"}}
     dota.items = lambda: {"blink": {"dname": "Blink Dagger"}}
-    screen.look_at_panel = lambda picture, slot, playing: ("npc_dota_hero_obsidian_destroyer", ["blink"])
+    screen.look_at_panel = lambda *_: ("npc_dota_hero_obsidian_destroyer", ["blink"])
     assert await screen.read("hero", b"jpg") == "ГЕРОЙ: Outworld Devourer\nПРЕДМЕТЫ: Blink Dagger" and not asked_model
-    screen.look_at_panel = lambda picture, slot, playing: (None, ["blink"])
+    screen.look_at_panel = lambda *_: (None, ["blink"])
     assert await screen.read("hero", b"jpg") == "ГЕРОЙ: Outworld Destroyer\nПРЕДМЕТЫ: Blink Dagger"
     assert len(asked_model) == 1 and "ПРЕДМЕТЫ" not in asked_model[0]
     gsi.journal.update(match="9", gear={})

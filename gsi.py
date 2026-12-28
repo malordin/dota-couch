@@ -26,12 +26,14 @@ LANES = (("top", "топ"), ("mid", "мид"), ("bot", "бот"))
 # (unit name after the side, what players call it, how many there are)
 BUILDINGS = [
     *((f"tower{n}_{lane}", f"T{n} {name}", 1) for lane, name in LANES for n in (1, 2, 3)),
-    ("tower4", "T4", 2),
+    ("tower4", "обе T4", 2),
     *((f"{kind}_rax_{lane}", f"казарма {word} {name}", 1)
       for lane, name in LANES for kind, word in (("melee", "ближняя"), ("range", "дальняя"))),
 ]
 # (clock, ultimates and saving items the player could have pressed) for the last seconds, to judge a death.
 recent = collections.deque(maxlen=60)
+# Since which second of the game each ultimate has been waiting to be pressed.
+idle = {}
 
 
 def token():
@@ -72,11 +74,8 @@ def summarize(data):
         return None
     slots = data.get("items") or {}
 
-    def names(prefix):
-        found = [
-            (slots.get(f"{prefix}{n}") or {}).get("name", "empty")
-            for n in range(9)
-        ]
+    def names(prefix, numbers=range(9)):
+        found = [(slots.get(f"{prefix}{n}") or {}).get("name", "empty") for n in numbers]
         return [x for x in found if x != "empty"]
 
     kit = {}
@@ -125,14 +124,23 @@ def summarize(data):
         gpm=me.get("gpm", 0),
         xpm=me.get("xpm", 0),
         buyback_cost=hero.get("buyback_cost", 0),
-        buyback_cooldown=hero.get("buyback_cooldown", 0),
+        # The game sends the game_time at which the buyback returns and keeps it after that, not the seconds left.
+        buyback_cooldown=max(0, (hero.get("buyback_cooldown") or 0) - area.get("game_time", 0)),
         items=names("slot"),
+        backpack=names("slot", range(6, 9)),  # the last ones of items: they do nothing from there
         stash=names("stash"),
         neutral=names("neutral"),
         scepter=bool(hero.get("aghanims_scepter")),
         shard=bool(hero.get("aghanims_shard")),
+        moon_shard_eaten="modifier_item_moon_shard_consumed" in (hero.get("permanent_buffs") or {}),
         abilities=kit,
     )
+
+
+def died(old, new):
+    """A death, not the Aegis bringing the hero straight back: that one costs no death."""
+    aegis = "item_aegis" in old["items"] and new["deaths"] == old["deaths"]
+    return old["alive"] and not new["alive"] and not aegis
 
 
 def button(name):
@@ -189,12 +197,19 @@ def track(old, new):
     if new["match"] != journal["match"]:
         journal.update(match=new["match"], events=[], side="", nick="", heroes={}, picked=[], gear={}, board=None, news=None)
         recent.clear()
+        idle.clear()
     if old and old["match"] != new["match"]:
         old = None
     clock, events, found = new["clock"], journal["events"], []
     ready = [name for name, a in new["abilities"].items() if a.get("ready")]
+    # Only a press ends the waiting: a stun or a death does not.
+    for name, a in new["abilities"].items():
+        if a.get("cooldown") or not a.get("level"):
+            idle.pop(name, None)
+        elif name in ready and button(name):
+            idle.setdefault(name, clock)
     if old:
-        if old["alive"] and not new["alive"]:
+        if died(old, new):
             moments = {at: (ults, items) for at, ults, items, _ in recent if 0 <= clock - at <= 6}
             around = [near for at, _, _, near in recent if near and 0 <= clock - at <= 6]
             # Two free seconds with the button ready: a single one is not enough to blame anyone.
@@ -271,6 +286,20 @@ def story():
     return "Журнал этой катки из самой игры:\n" + "\n".join(lines) if lines else ""
 
 
+def unpressed():
+    """The ultimates that have been ready for a while, for the coach: the game itself says only "ready"."""
+    state, age = current()
+    if not state or age >= 45 or not state.get("alive"):
+        return ""
+    lines = [
+        f"{dota.ability_name(name)} готов и не нажат уже {waited // 60} мин {waited % 60} с"
+        for name, since in idle.items()
+        # Short ultimates are also kept as a way out (Shadow Dance): holding one is no mistake.
+        if (waited := state["clock"] - since) >= 45 and dota.cooldown(name) >= 45
+    ]
+    return "Ульт простаивает: " + "; ".join(lines) + "." if lines else ""
+
+
 def alert():
     """What the coach says without being asked: an item an enemy got, a death, the start, a saving item, the buyback."""
     state, age = current()
@@ -283,6 +312,12 @@ def alert():
     news = journal.get("news")
     if news and time.time() - news["at"] < 30:
         return say(news["id"], news["text"])
+    # Their ancient has nothing in front of it and several of them were just killed: this is where games are ended.
+    # The game tells the score only, a buyback brings one back unseen: hence the "if".
+    killed, lost = kills_within(40)
+    # An even trade is no window: with half of the own team gone too, nobody is left to take it.
+    if killed >= 3 and killed - lost >= 2 and state.get("alive") and ALL_T4 in fallen(theirs=True):
+        return say(f"throne-{clock // 120}", f"Убили {killed}, а их трон открыт. Если не выкупаются, все бьют трон.")
     death = next((e for e in reversed(journal["events"]) if e["kind"] == "death"), None)
     if death and 0 <= clock - death["clock"] <= 60:
         parts, habit = [], None
@@ -317,6 +352,10 @@ def alert():
     short = state.get("buyback_cost", 0) - state.get("gold", 0)
     if clock >= 30 * 60 and state.get("alive") and not state.get("buyback_cooldown") and short > 0:
         return say(f"buyback-{clock // 240}", f"На выкуп не хватает {short} золота: умрёшь сейчас, не откупишься.")
+    # Gold that only lies in the pocket fights nobody. Once in five minutes at most.
+    spare = -short
+    if clock >= 35 * 60 and state.get("alive") and spare >= 4000:  # about what Black King Bar costs
+        return say(f"rich-{clock // 300}", f"Сверх выкупа лежит {spare} золота: потрать до следующей драки.")
     return None
 
 
@@ -406,18 +445,42 @@ def look_at_map(data, match):
     # Both ancients on it: a whole picture, not an older config without the minimap.
     if standing["npc_dota_goodguys_fort"] and standing["npc_dota_badguys_fort"]:
         map_now["fallen"] = {
-            side: [label for unit, label, count in BUILDINGS if standing[f"npc_dota_{team}_{unit}"] < count]
+            side: [
+                "одна из двух T4" if count == 2 and standing[f"npc_dota_{team}_{unit}"] else label
+                for unit, label, count in BUILDINGS if standing[f"npc_dota_{team}_{unit}"] < count
+            ]
             for side, team in (("radiant", "goodguys"), ("dire", "badguys"))
         }
     clock = (data.get("map") or {}).get("clock_time", 0)
     # The game never says which enemy is dead, only the score: the last 100 s are about a late game respawn.
-    kills = (data.get("map") or {}).get(f"{journal.get('side')}_score")
+    side, area_now = journal.get("side"), data.get("map") or {}
+    kills, lost = area_now.get(f"{side}_score"), area_now.get({"radiant": "dire_score", "dire": "radiant_score"}.get(side))
     if kills is not None:
-        map_now["kills"] = [k for k in map_now["kills"] if clock - k[0] <= 100] + [(clock, kills)]
+        map_now["kills"] = [k for k in map_now["kills"] if clock - k[0] <= 100] + [(clock, kills, lost or 0)]
     for x in icons:
         unit = str(x.get("unitname", ""))
         if x.get("image") == "minimap_enemyicon" and unit.startswith("npc_dota_hero_"):
             map_now["spotted"][unit] = (clock, x.get("xpos", 0), x.get("ypos", 0))
+
+
+ALL_T4 = "обе T4"
+
+
+def fallen(theirs):
+    """The buildings the player's side or the enemy has lost, as far as the minimap has shown."""
+    side = journal.get("side")
+    if not side or not map_now["fallen"] or map_now["match"] != active_match():
+        return []
+    return map_now["fallen"][{"radiant": "dire", "dire": "radiant"}[side] if theirs else side]
+
+
+def kills_within(seconds):
+    """(enemy heroes killed, own lost) in the last seconds, by the score."""
+    found = map_now["kills"]
+    if not found:
+        return 0, 0
+    _, kills, lost = next(k for k in found if k[0] >= found[-1][0] - seconds)
+    return found[-1][1] - kills, found[-1][2] - lost
 
 
 def seen_on_map():
@@ -432,6 +495,13 @@ def seen_on_map():
             f"ПОСТРОЙКИ (миникарта): у нас снесено: {', '.join(ours) or 'ничего'}. "
             f"У врагов снесено: {', '.join(theirs) or 'ничего'}."
         )
+        if ALL_T4 in theirs:
+            lines.append("ТРОН ВРАГОВ ОТКРЫТ: обе их T4 уже снесены, добивать перед троном нечего.")
+        if ALL_T4 in ours:
+            lines.append("НАШ ТРОН ОТКРЫТ: обе наши T4 снесены.")
+        for lost, who in ((theirs, "У нас"), (ours, "У врагов")):
+            if sum(x.startswith("казарма") for x in lost) == 6:
+                lines.append(f"{who} мегакрипы.")
     state, _ = current()
     enemies = [u for u, team in (journal.get("heroes") or {}).items() if (team == 2) != (side == "radiant")]
     if state and enemies:
@@ -486,10 +556,19 @@ DRAFT = {"WAIT_FOR_PLAYERS_TO_LOAD", "CUSTOM_GAME_SETUP", "HERO_SELECTION", "PLA
          "TEAM_SHOWCASE", "WAIT_FOR_MAP_TO_LOAD"}
 
 
+# The stages of them where a hero can still be taken.
+PICKING = {"CUSTOM_GAME_SETUP", "HERO_SELECTION", "PLAYER_DRAFT"}
+
+
 def drafting():
     """Whether the game has just said that heroes are still being picked."""
     fresh = game and time.time() - game["received"] < 45
     return bool(fresh and str(game.get("phase", "")).removeprefix("DOTA_GAMERULES_STATE_") in DRAFT)
+
+
+def choosing():
+    """Whether a hero is still being chosen: the answer has seconds, not a minute."""
+    return drafting() and str(game.get("phase", "")).removeprefix("DOTA_GAMERULES_STATE_") in PICKING
 
 
 def current():

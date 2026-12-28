@@ -14,6 +14,7 @@ const PATHS = {
   chat: "M4 5h16v11H11l-5 4v-4H4Z",
   send: "M4 12L20 4L14 20L11 13Z",
   expand: "M9 4H4v5M15 4h5v5M4 15v5h5M15 20h5v-5",
+  gear: "M12 9a3 3 0 1 0 0 6a3 3 0 0 0 0-6ZM10.3 3h3.4l.5 2.4 1.7 1 2.3-.8 1.7 3-1.8 1.6v2l1.8 1.6-1.7 3-2.3-.8-1.7 1-.5 2.4h-3.4l-.5-2.4-1.7-1-2.3.8-1.7-3 1.8-1.6v-2L4.1 8.6l1.7-3 2.3.8 1.7-1Z",
 };
 
 export function Icon({ name, size = 18, fill }: { name: keyof typeof PATHS; size?: number; fill?: boolean }) {

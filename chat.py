@@ -16,6 +16,8 @@ from replay import DATA, store
 from coach import pack
 
 log = logging.getLogger("coach")
+# The web search cites its sources in the middle of a sentence: nobody reads links in a fight.
+CITED = re.compile(r"[ \t]*\(\[[^\]\n]*\]\(https?://[^\s)]*\)\)|\[([^\]\n]*)\]\(https?://[^\s)]*\)")
 
 HOME = Path(os.getenv("PI_CODING_AGENT_DIR", "/codex/pi"))
 MODEL = os.getenv("COACH_MODEL", "openai-codex/gpt-6.3-astra")
@@ -337,6 +339,8 @@ async def answer(
         if problem or not text.strip():
             log.warning("ответа нет: %s", problem or "пустой")
             raise ValueError()
+        if key == "live":
+            text = CITED.sub(lambda found: found[1] or "", text)
         now = int(time.time())
         asked = {"role": "user", "text": question, "at": now, **({"images": len(images)} if images else {})}
         if seen:
@@ -450,7 +454,7 @@ async def delete(req):
 
 def install(app):
     HOME.mkdir(mode=0o700, parents=True, exist_ok=True)
-    servers = {"dota": {"url": "http://127.0.0.1:8765/mcp", "exposure": "direct"}}
+    servers = {"dota": {"url": f"http://127.0.0.1:{os.getenv('LISTEN_PORT', '8765')}/mcp", "exposure": "direct"}}
     store(HOME / "mcp.json", {"mcpServers": servers})
     app.router.routes.insert(0, Route("/personal/chat", chat, methods=["GET", "POST"]))
     app.router.routes.insert(0, Route("/personal/delete", delete, methods=["POST"]))

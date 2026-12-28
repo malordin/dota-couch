@@ -170,29 +170,44 @@ function EnemyGear({ list }: { list: NonNullable<LiveState["gear"]> }) {
   );
 }
 
-/** The screenshots that went to the coach: each one is here the moment it is taken, then with what was read. */
+/**
+ * The screenshots that went to the coach: each one is here the moment it is taken, then with what was read. A read
+ * scoreboard is half a window of text, so only a line about the latest shows until it is opened.
+ */
 function Shots({ list }: { list: NonNullable<LiveState["shots"]> }) {
   const reading = list.filter((s) => s.state === "reading").length;
+  const last = list[list.length - 1];
+  const line = (s: (typeof list)[number]) => s.text || (s.kind === "tab" ? "таблица принята" : "закуп принят");
   return (
-    <ul id="shots" aria-live="polite" className="card grid gap-1 px-3 py-2 text-[13px]">
-      {reading > 0 && (
-        <li className="flex items-center gap-2 font-semibold">
-          <span className="spinner" />
-          Читаю скринов: {reading}
-        </li>
-      )}
-      {list
-        .slice(-6)
-        .reverse()
-        .map((s) => (
-          <li key={s.id} className={"flex gap-2 " + MARKS[s.state][1]}>
-            <span className="w-3 shrink-0">{MARKS[s.state][0] || "…"}</span>
-            <span className="[overflow-wrap:anywhere]">
-              <Rich text={s.text || (s.kind === "tab" ? "таблица принята" : "закуп принят")} />
-            </span>
-          </li>
-        ))}
-    </ul>
+    <details id="shots" className="card min-w-0 px-3 py-2 text-[13px]">
+      <summary className="flex items-center gap-2">
+        {reading > 0 ? (
+          <>
+            <span className="spinner" />
+            <b aria-live="polite">Читаю скринов: {reading}</b>
+          </>
+        ) : (
+          <span className={"w-3 shrink-0 " + MARKS[last.state][1]}>{MARKS[last.state][0]}</span>
+        )}
+        <span className="min-w-0 flex-1 truncate">
+          <Rich text={line(last)} />
+        </span>
+        <span className="shrink-0 text-accent">скрины</span>
+      </summary>
+      <ul className="mt-2 grid max-h-[35vh] gap-1 overflow-y-auto">
+        {list
+          .slice(-6)
+          .reverse()
+          .map((s) => (
+            <li key={s.id} className={"flex gap-2 " + MARKS[s.state][1]}>
+              <span className="w-3 shrink-0">{MARKS[s.state][0] || "…"}</span>
+              <span className="[overflow-wrap:anywhere]">
+                <Rich text={line(s)} />
+              </span>
+            </li>
+          ))}
+      </ul>
+    </details>
   );
 }
 
@@ -220,6 +235,7 @@ const Composer = memo(function Composer({
   busy,
   online,
   compact,
+  choosing,
   send,
   stop,
   fail,
@@ -229,6 +245,7 @@ const Composer = memo(function Composer({
   busy: boolean;
   online: boolean;
   compact?: boolean;
+  choosing?: boolean;
   send: (message: string, images: string[]) => Promise<boolean>;
   stop: () => void;
   fail: (problem: string) => void;
@@ -299,11 +316,11 @@ const Composer = memo(function Composer({
       }}
     >
       <div className={compact ? "grid grid-cols-3 gap-2" : "flex flex-wrap gap-2"}>
-        {CHIPS.map((chip) => (
+        {(choosing ? ["Кого брать?"] : CHIPS).map((chip) => (
           <button
             key={chip}
             type="button"
-            className={"btn min-h-[38px] " + (compact ? "px-2 text-[13px] leading-tight" : "max-sm:px-3 max-sm:text-[13px]")}
+            className={"btn min-h-[38px] " + (choosing ? "btn-primary col-span-3 grow " : "") + (compact ? "px-2 text-[13px] leading-tight" : "max-sm:px-3 max-sm:text-[13px]")}
             disabled={locked || !ready}
             onClick={() => submit(chip)}
           >
@@ -577,6 +594,7 @@ export default function Live({
         busy={busy}
         online={online}
         compact={compact}
+        choosing={state?.choosing}
         send={send}
         stop={stop}
         fail={setError}
@@ -631,6 +649,9 @@ export default function Live({
     </div>
   );
 
+  // Only the Windows program has this: the page asks it to open its settings.
+  const program = typeof window === "undefined" ? undefined : (window as { ipc?: { postMessage(m: string): void } }).ipc;
+
   const small = compact ? " min-h-[34px] px-3 py-1 text-[13px]" : "";
   const head = (
     <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -668,6 +689,18 @@ export default function Live({
           Новая катка
         </button>
       )}
+      {compact && program && (
+        <button
+          id="window-settings"
+          type="button"
+          className={"btn" + small}
+          aria-label="Настройки окна"
+          title="Настройки окна"
+          onClick={() => program.postMessage("settings")}
+        >
+          <Icon name="gear" />
+        </button>
+      )}
     </div>
   );
 
@@ -677,9 +710,18 @@ export default function Live({
     </p>
   );
 
-  // Only the Windows program has this: the page asks it to open its settings.
-  const program = typeof window === "undefined" ? undefined : (window as { ipc?: { postMessage(m: string): void } }).ipc;
-  // And tells it that it has loaded: without this word the program loads the page again the next time it is shown.
+  // The program loads this page once and keeps it for days: a newer one on the server replaces it, but never in the
+  // middle of something. A voice turned on would be lost, the browser wants a click for it.
+  const build = useRef("");
+  useEffect(() => {
+    if (!compact || !state?.web) return;
+    build.current ||= state.web;
+    const field = document.getElementById("livetext") as HTMLTextAreaElement | null;
+    const midway = busy || voice || state.asking || field?.value || document.querySelector("#live figure");
+    if (build.current !== state.web && !midway) location.reload();
+  }, [state, busy, voice]);
+
+  // Tells the program that the page has loaded: without this word the program loads the page again the next time it is shown.
   useEffect(() => {
     if (compact) program?.postMessage("up");
   }, []);
@@ -690,17 +732,7 @@ export default function Live({
         {head}
         {alert}
         {chat}
-        <p className="mt-3 text-center text-[12px] text-dim">
-          Esc прячет окно
-          {program && (
-            <>
-              {" · "}
-              <button className="underline" onClick={() => program.postMessage("settings")}>
-                настройки окна
-              </button>
-            </>
-          )}
-        </p>
+        <p className="mt-3 text-center text-[12px] text-dim">Esc прячет окно</p>
       </section>
     );
 
@@ -820,7 +852,7 @@ export default function Live({
                   В настройках Dota включи режим «окно без рамки», иначе окно не покажется поверх игры.
                 </li>
                 <li>
-                  <code>F8</code> открывает тренера, <code>Esc</code> прячет. В настройках окна (ссылка внизу окна или значок у
+                  <code>F8</code> открывает тренера, <code>Esc</code> прячет. В настройках окна (шестерёнка справа сверху или значок у
                   часов) проверь, те ли куски экрана снимаются, и поменяй клавиши.
                 </li>
                 <li>
