@@ -340,8 +340,22 @@ def story():
     return "Журнал этой катки из самой игры:\n" + "\n".join(lines) if lines else ""
 
 
+def untaken(state):
+    """A basic ability still at zero while points go into another: Toss was taken eighth and nobody said a word."""
+    level, kit = state.get("level", 0), state.get("abilities") or {}
+    if not 5 <= level <= 9:
+        return ""
+    try:
+        basics = [key for key in dota.skill_kit(state["hero"]) if key in kit]
+    except Exception:
+        return ""  # no hero data, no warning
+    if max((kit[key]["level"] for key in basics), default=0) < 2:
+        return ""
+    return next((key for key in basics if not kit[key]["level"]), "")
+
+
 def alert():
-    """What the coach says without being asked: an item an enemy got, a death, the start, a saving item, the buyback."""
+    """What the coach says without being asked: an item an enemy got, a death, a skill left out, the buyback."""
     state, age = current()
     if not state or age >= 45:
         return None
@@ -378,20 +392,18 @@ def alert():
         if foes >= 2 and (not friends or foes - friends >= 3):
             parts.append(f"Поймали в меньшинстве: врагов рядом {foes}, своих {friends}.")
             habit = habit or known.get("outnumbered")
-        if death.get("again"):
-            parts.append("Вторая смерть за две минуты: не возвращайся туда же.")
-            habit = habit or known.get("again")
         if habit:
             parts.append("Это не в первый раз: " + habit["stat"] + ".")
         if parts:
             return say(death["clock"], " ".join(parts))
-    if told and clock <= 60:
-        return say("start", "На эту катку: " + " ".join(h["remind"] for h in told[:2]))
     for e in reversed(journal["events"]):
         if e["kind"] == "item" and 0 <= clock - e["clock"] <= 30:
             for name, (item, label) in habits.SAVES.items():
                 if e["name"] == item and "save:" + name in known:
                     return say(item, f"{label} есть. " + known["save:" + name]["remind"])
+    if skill := untaken(state):
+        return say(f"skill-{skill}", f"{dota.ability_name(skill)} всё ещё не взят, а уровень уже {state['level']}: "
+                   "бери следующим очком.")
     # Late in the game a death without the buyback can end it. The id changes every four minutes: not more often.
     short = state.get("buyback_cost", 0) - state.get("gold", 0)
     if clock >= 30 * 60 and state.get("alive") and not state.get("buyback_cooldown") and short > 0:

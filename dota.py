@@ -53,6 +53,51 @@ def aghanim(unit):
     return "AGHANIM ТВОЕГО ГЕРОЯ:\n" + "\n".join(lines) if lines else ""
 
 
+def ability_list(unit):
+    """A hero's abilities as the current patch has them: damage type, BKB, cooldown, what they do."""
+    kits, every = opendota("hero_abilities.json", "constants/hero_abilities", 7), abilities()
+    later = upgrades(unit)
+    return [
+        {
+            "name": a["dname"],
+            **({"only_with": later[a["dname"]]} if a["dname"] in later else {}),
+            "damage": a.get("dmg_type"),
+            "pierces_bkb": a.get("bkbpierce"),
+            "dispellable": a.get("dispellable"),
+            "cooldown": a.get("cd"),
+            "does": (a.get("desc") or "")[:220],
+        }
+        for key in (kits.get(unit) or {}).get("abilities", [])
+        if (a := every.get(key) or {}).get("dname")
+    ]
+
+
+def matchup(units):
+    """The abilities of these heroes, a line each: without them the coach sent a magic burst into Fate's Edict."""
+    names = {x["name"]: x["localized_name"] for x in heroes().values()}
+    out = []
+    for unit in units:
+        lines = []
+        for a in ability_list(unit):
+            tags = ", ".join(filter(None, (
+                a["damage"] if isinstance(a["damage"], str) else None,
+                "сквозь BKB" if a["pierces_bkb"] == "Yes" else None,
+                f"только с {a['only_with']}" if "only_with" in a else None,
+            )))
+            lines.append(f"- {a['name']}{f' ({tags})' if tags else ''}: {a['does']}")
+        out.append(f"{names.get(unit, unit)}:\n" + "\n".join(lines))
+    return "\n".join(out)
+
+
+def skill_kit(unit):
+    """The hero's three basic abilities, the ones skill points go into."""
+    kits, every = opendota("hero_abilities.json", "constants/hero_abilities", 7), abilities()
+    return [
+        key for key in (kits.get(unit) or {}).get("abilities", [])[:3]
+        if key != "generic_hidden" and not (every.get(key) or {}).get("is_innate")
+    ]
+
+
 def evasion(unit):
     """The hero's abilities that make attacks miss, told by the attribute names of the game constants."""
     kits, every = opendota("hero_abilities.json", "constants/hero_abilities", 7), abilities()
@@ -343,30 +388,12 @@ def install(server):
     @server.tool()
     def hero_info(names: list[str]) -> list[dict]:
         """Abilities of heroes (English names): damage type, whether they pierce BKB (spell immunity), dispel, cooldown. Ask for all enemies at once."""
-        kits = opendota("hero_abilities.json", "constants/hero_abilities", 7)
-        every = opendota("abilities.json", "constants/abilities", 7)
         out = []
         for name in names[:10]:
             hero = find_hero(name)
-            later = upgrades(hero["name"])
-            abilities = []
-            for key in kits.get(hero["name"], {}).get("abilities", []):
-                a = every.get(key) or {}
-                if a.get("dname"):
-                    abilities.append(
-                        {
-                            "name": a["dname"],
-                            **({"only_with": later[a["dname"]]} if a["dname"] in later else {}),
-                            "damage": a.get("dmg_type"),
-                            "pierces_bkb": a.get("bkbpierce"),
-                            "dispellable": a.get("dispellable"),
-                            "cooldown": a.get("cd"),
-                            "does": (a.get("desc") or "")[:220],
-                        }
-                    )
             out.append(
                 {"hero": hero["localized_name"], "attack": hero.get("attack_type"), "roles": hero.get("roles"),
-                 "abilities": abilities}
+                 "abilities": ability_list(hero["name"])}
             )
         return out
 

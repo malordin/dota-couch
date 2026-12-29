@@ -93,7 +93,7 @@ gsi.game.update(state=old, received=time.time())
 assert "Black King Bar" in gsi.alert()["text"] and "4 из 6" in gsi.alert()["text"], "warned with the habit"
 gsi.journal["events"] = []
 gsi.game.update(state={**old, "clock": 10}, received=time.time())
-assert gsi.alert()["text"] == "На эту катку: жми раньше", "reminded at the start"
+assert gsi.alert() is None, "no general advice at the start"
 habits.FILE.unlink()
 
 # The minimap: gone buildings and where the enemies were.
@@ -324,4 +324,33 @@ for state, phase, out in ((None, "", True), ({"match": "9"}, "DOTA_GAMERULES_STA
 gsi.game.update(state=None, received=time.time() - 60, phase="")
 assert not gsi.out_of_match(), "old news"
 gsi.game.clear()
+
+# A basic skill left out while the points go into another one.
+dota.skill_kit = lambda unit: ["tiny_avalanche", "tiny_toss", "tiny_tree_grab"]
+taken = lambda **levels: {"match": "9", "clock": 500, "level": 7, "alive": True, "hero": "npc_dota_hero_tiny",
+                          "abilities": {f"tiny_{key}": {"level": value} for key, value in levels.items()}}
+assert gsi.untaken(taken(avalanche=2, toss=0, tree_grab=4)) == "tiny_toss"
+assert not gsi.untaken(taken(avalanche=2, toss=1, tree_grab=4)), "all three taken"
+assert not gsi.untaken(taken(avalanche=1, toss=0)), "nothing is being maxed yet"
+assert not gsi.untaken({**taken(avalanche=2, toss=0), "level": 4}), "too early to tell"
+gsi.journal.update(match="9", events=[], news=None)
+gsi.game.update(state=taken(avalanche=2, toss=0, tree_grab=4), received=time.time())
+assert gsi.alert()["id"] == "9-skill-tiny_toss" and "уровень уже 7" in gsi.alert()["text"], gsi.alert()
+gsi.game.clear()
+
+# The plan given once is handed back to the coach; the one from the pick is for a hero that may not be taken.
+said = lambda text: {"role": "coach", "text": text, "at": 1}
+chat.history = lambda key: [
+    said("КУПИТЬ: Blink Dagger.\n\nПЛАН НА ИГРУ: прокаст: Blink Dagger, Black King Bar.\n\nСЕЙЧАС: фарми."),
+    said("БРАТЬ: Tiny.\nПЛАН НА ИГРУ: другое."),
+    said("КУПИТЬ: Black King Bar."),
+]
+assert live.plan() == "ПЛАН НА КАТКУ (ты его уже дал): прокаст: Blink Dagger, Black King Bar.", live.plan()
+
+# The abilities of the heroes reach the coach with what matters against a build.
+dota.heroes = lambda: {"111": {"name": "npc_dota_hero_oracle", "localized_name": "Oracle"}}
+dota.upgrades = lambda unit: {}
+dota.opendota = lambda name, *_: {"npc_dota_hero_oracle": {"abilities": ["oracle_fates_edict", "generic_hidden"]}}
+dota.abilities = lambda: {"oracle_fates_edict": {"dname": "Fate's Edict", "bkbpierce": "Yes", "desc": "magic immune"}}
+assert dota.matchup(["npc_dota_hero_oracle"]) == "Oracle:\n- Fate's Edict (сквозь BKB): magic immune"
 print("OK: journal")
