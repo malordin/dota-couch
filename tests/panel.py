@@ -71,4 +71,10 @@ assert panel.owner(shot, panel.Abilities({"invoker": [kits["lion"][0]] * 5}))[0]
 # Many heroes: a rough look picks who to compare properly.
 crowd = {**kits, **{f"hero{n}": [icon(128, 128) for _ in range(4)] for n in range(panel.MANY)}}
 assert panel.owner(shot, panel.Abilities(crowd))[0] == "lion"
+
+# A panel seen before tells the hero again, dead or alive; another hero's doesn't, and nothing is made up from nothing.
+rows = {hero: panel.look(draw(full, hero=hero)) for hero in ("lion", "axe")}
+assert panel.recall(panel.look(shot.point(lambda v: v // 2)), rows) == "lion"
+assert panel.recall(panel.look(draw(full, hero="luna")), rows) is None
+assert panel.recall(panel.look(shot), {}) is None
 print("OK: panel")

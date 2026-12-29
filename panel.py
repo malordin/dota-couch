@@ -21,6 +21,11 @@ FOUND, SURE, EMPTY = 0.82, 0.8, 9.0
 CLEAR, LOW, LEAD = 0.72, 0.42, 0.07
 SHORTLIST, BACKPACK = 40, 0.68
 MANY = 16  # more heroes than a match has
+# With all ten of the match known the right one may look much weaker (cosmetics, the grey of an enemy): then the lead
+# over the next one tells. Real frames: the right one 0.65-0.75 led by 0.15 and more, a wrong one never by 0.07.
+NEAR, AHEAD = 0.65, 0.12
+# A panel seen before in this match: the same hero scored 0.8 and more, another one 0.64 at most.
+SEEN, SEEN_AHEAD = 0.75, 0.1
 # The empty neutral slot holds a grey picture of a chest.
 ROUND_FOUND, ROUND_COLOUR = 0.7, 8.0
 
@@ -246,6 +251,23 @@ def middle(picture, scale, shrink=1):
     return region[: height * 55 // 100, region.shape[1] * 30 // 100 : region.shape[1] * 75 // 100]
 
 
+def look(picture, scale=None):
+    """The ability row as it is drawn now: in one match a hero looks the same every time it is clicked."""
+    region = middle(picture, scale or 1.0)[..., 0]
+    height, width = region.shape
+    row = region[height * 15 // 100 : height * 85 // 100, width * 20 // 100 : width * 75 // 100]
+    return np.asarray(Image.fromarray(row.astype(np.uint8)).resize((156, 42)), np.float32)[None, ..., None]
+
+
+def recall(row, seen):
+    """The hero whose remembered row this is, or None. seen is {hero: row}."""
+    scores = sorted(((float(parts(row, one, keep=7, columns=6, rows=2)[0, 0]), hero) for hero, one in list(seen.items())), reverse=True)
+    if not scores:
+        return None
+    (score, hero), next_one = scores[0], scores[1][0] if len(scores) > 1 else 0.0
+    return hero if score >= SEEN and score - next_one >= SEEN_AHEAD else None
+
+
 def ranked(region, templates, owners):
     """Heroes by how well their best three icons are found, each in its own place, the best first: [(score, hero)].
 
@@ -295,4 +317,6 @@ def owner(picture, abilities, scale=None):
         if sure():
             break
     hero, score, lead = best
-    return (hero, score) if score >= FOUND and lead >= LEAD else (None, score)
+    whole_match = len(abilities.heroes) == 10
+    found = score >= FOUND and lead >= LEAD or whole_match and score >= NEAR and lead >= AHEAD
+    return (hero, score) if found else (None, score)

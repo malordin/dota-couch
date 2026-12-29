@@ -172,7 +172,7 @@ async def check_test_shot():
 
 # The icons come from the CDN: here the panel is read by a stand-in, tests/panel.py checks the real reading.
 real_read, real_look = screen.read, screen.look_at_panel
-screen.look_at_panel = lambda *_: (None, None)
+screen.look_at_panel = lambda *_: (None, None, None)
 asyncio.run(check_test_shot())
 
 
@@ -187,11 +187,18 @@ async def check_read():
     chat.once = once
     dota.heroes = lambda: {"76": {"name": "npc_dota_hero_obsidian_destroyer", "localized_name": "Outworld Devourer"}}
     dota.items = lambda: {"blink": {"dname": "Blink Dagger"}}
-    screen.look_at_panel = lambda *_: ("npc_dota_hero_obsidian_destroyer", ["blink"])
+    screen.look_at_panel = lambda *_: ("npc_dota_hero_obsidian_destroyer", ["blink"], "row")
     assert await screen.read("hero", b"jpg") == "ГЕРОЙ: Outworld Devourer\nПРЕДМЕТЫ: Blink Dagger" and not asked_model
-    screen.look_at_panel = lambda *_: (None, ["blink"])
+    screen.look_at_panel = lambda *_: (None, ["blink"], "row")
     assert await screen.read("hero", b"jpg") == "ГЕРОЙ: Outworld Destroyer\nПРЕДМЕТЫ: Blink Dagger"
     assert len(asked_model) == 1 and "ПРЕДМЕТЫ" not in asked_model[0]
+    assert screen.remembered() == {"npc_dota_hero_obsidian_destroyer": "row"}, "the name the model read is remembered by the look"
+    # A guess at a hero who is not among the ten never becomes an enemy of this match.
+    playing = {f"npc_dota_hero_{n}": 2 + n % 2 for n in range(10)}
+    gsi.journal.update(match="9", gear={}, heroes=playing)
+    kept, words, _ = screen.remember("hero", "ГЕРОЙ: Outworld Devourer\nПРЕДМЕТЫ: нет", slot=-2)
+    assert not kept and "в этой катке нет" in words and not screen.unit_at(-2), words
+    gsi.journal["heroes"] = {}
     gsi.journal.update(match="9", gear={})
     assert screen.remember("hero", "ГЕРОЙ: Outworld Destroyer\nПРЕДМЕТЫ: нет")[2] == "Outworld Devourer", "the game renamed the hero"
     screen.remember("hero", "ГЕРОЙ: Outworld Devourer\nПРЕДМЕТЫ: нет", slot=-6)
