@@ -20,7 +20,30 @@ const BLOCKS: [string, string, string][] = [
 ];
 
 /** Screenshots are scaled down in the browser: enough to read item icons, quick to send. */
-async function shrink(file: File) {
+type Program = { ipc?: { postMessage(m: string): void }; coachShot?: (url?: string | null) => void };
+
+// The game tells nothing about the draft: in the program the pick question takes the screen with it.
+// A program too old to answer costs the wait and nothing else.
+function shotFromProgram(): Promise<string[]> {
+  const page = window as Program;
+  if (!page.ipc) return Promise.resolve([]);
+  return new Promise((resolve) => {
+    const done = async (url?: string | null) => {
+      clearTimeout(timer);
+      delete page.coachShot;
+      try {
+        resolve(url ? [await shrink(await (await fetch(url)).blob())] : []);
+      } catch {
+        resolve([]);
+      }
+    };
+    const timer = setTimeout(done, 1500);
+    page.coachShot = done;
+    page.ipc!.postMessage("pick");
+  });
+}
+
+async function shrink(file: Blob) {
   const image = await createImageBitmap(file);
   const scale = Math.min(1, 1920 / image.width);
   const canvas = document.createElement("canvas");
@@ -299,9 +322,10 @@ const Composer = memo(function Composer({
   const submit = async (chip?: string) => {
     const message = (chip ?? text).trim();
     if (locked || !ready || (!message && !shots.length)) return;
-    const images = shots;
+    const own = shots;
     setShots([]);
     if (!chip) setText("");
+    const images = choosing && !own.length ? await shotFromProgram() : own;
     if (await send(message, images)) return;
     setShots((list) => (list.length ? list : images));
     if (!chip) setText((typed) => typed || message);
@@ -650,7 +674,7 @@ export default function Live({
   );
 
   // Only the Windows program has this: the page asks it to open its settings.
-  const program = typeof window === "undefined" ? undefined : (window as { ipc?: { postMessage(m: string): void } }).ipc;
+  const program = typeof window === "undefined" ? undefined : (window as Program).ipc;
 
   const small = compact ? " min-h-[34px] px-3 py-1 text-[13px]" : "";
   const head = (
@@ -772,7 +796,7 @@ export default function Live({
                   <span className="block text-[13px] text-dim">{h.stat}</span>
                 </div>
               ))}
-              <p className="text-[12px] text-dim">Посчитано по повторам. Тренер напомнит о них по ходу игры.</p>
+              <p className="text-[12px] text-dim">Посчитано по повторам.</p>
             </section>
           )}
 

@@ -117,6 +117,16 @@ fn dota() -> Option<Area> {
         if !program_of(id)?.ends_with("\\dota2.exe") {
             return None;
         }
+        area_of(window)
+    }
+}
+
+/// Where the inside of a window lies on the screen; None for a minimised one.
+fn area_of(window: HWND) -> Option<Area> {
+    unsafe {
+        if window.is_null() || IsIconic(window) != 0 {
+            return None;
+        }
         let mut corner: POINT = zeroed();
         let mut area: RECT = zeroed();
         // A window being minimised can have a width and no height: cutting zones out of it would crash.
@@ -380,6 +390,8 @@ const SETTINGS: &str = "http://coach.localhost/";
 /// What other threads and the pages tell the program.
 enum Msg {
     OpenSettings,
+    /// A question about the pick: the coach page asks for the screen to go with it.
+    Pick,
     Page(String),
     Sent { id: u64, picture: Vec<u8>, result: String },
     /// The server turned out not to have this one: the next click sends it again.
@@ -774,6 +786,18 @@ impl App {
         });
     }
 
+    /// The screen of the draft for the coach: the game itself tells nothing about it.
+    fn pick(&mut self) {
+        let front = unsafe { GetForegroundWindow() };
+        // Only with the game or the coach in front: never a picture of whatever else is on the screen.
+        let picture = (front == self.window.hwnd() as HWND || dota().is_some())
+            .then(|| area_of(unsafe { FindWindowW(null(), wide("Dota 2").as_ptr()) }))
+            .flatten()
+            .and_then(|area| self.grab(area).map(|pixels| data_url(&jpeg(&pixels, area.width, area.height))));
+        note(&format!("скрин пика: {}", if picture.is_some() { "снят" } else { "Dota не видно" }));
+        self.tell("window.coachShot?.", json!(picture));
+    }
+
     fn take_frame(&mut self) {
         self.capture_at = None;
         let taken = dota().and_then(|screen| self.grab(screen).map(|pixels| (pixels, screen.width, screen.height)));
@@ -1106,8 +1130,10 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
             } else if request.uri().host() == Some("coach.localhost") {
                 let _ = told.send_event(Msg::Page(request.into_body()));
             } else if request.body() == "settings" {
-                // The only thing the server's page may ask for.
+                // The server's page may ask for this and for the Dota window during the pick, nothing else.
                 let _ = told.send_event(Msg::OpenSettings);
+            } else if request.body() == "pick" {
+                let _ = told.send_event(Msg::Pick);
             } else if request.body() == "up" {
                 let _ = told.send_event(Msg::Up);
             }
@@ -1203,6 +1229,7 @@ fn start() -> Result<(), Box<dyn std::error::Error>> {
                 app.flip();
             }
             Event::UserEvent(Msg::OpenSettings) => app.open_settings(),
+            Event::UserEvent(Msg::Pick) => app.pick(),
             Event::UserEvent(Msg::Page(message)) => app.told(&message),
             Event::UserEvent(Msg::Tested(text)) => app.tell("tested", json!(text)),
             Event::UserEvent(Msg::Update(found)) => app.updated(found),
