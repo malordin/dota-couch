@@ -175,7 +175,7 @@ async def main():
                 })
                 lines.append(t_line(s, u))
 
-            # TF 1700..1730: `idle_ult` (team lost 0:2, player participated dmg=1200 and survived, Eclipse ready entire fight, never cast).
+            # TF 1700..1730: team lost 0:2, player survived with Eclipse never cast. Keeping an ultimate is no mistake.
             for s in range(1695, 1732):
                 u = base_units({
                     0: {1: 5000, 2: 5000},
@@ -186,7 +186,7 @@ async def main():
                 })
                 lines.append(t_line(s, u, buttons=[(5, "Luna_Eclipse", 0, 150, 1, 1)]))
 
-            # TF 1800..1830: `idle_ult` EXCUSE (player cast Eclipse during fight -> NOT `idle_ult`).
+            # TF 1800..1830: the same with Eclipse cast.
             for s in range(1795, 1832):
                 u = base_units({
                     0: {1: 5000, 2: 5000},
@@ -248,7 +248,7 @@ async def main():
                     {"type": "building_kill", "time": 1355, "key": "npc_dota_goodguys_tower3_mid"},
                     # Enemy tower during TF 1600..1630 -> split-push excuse!
                     {"type": "building_kill", "time": 1620, "key": "npc_dota_badguys_tower2_bot"},
-                    # Enemy Roshan right after TF 1700..1730 -> boosts idle_ult cost!
+                    # Enemy Roshan after TF 1700..1730.
                     {"type": "CHAT_MESSAGE_ROSHAN_KILL", "time": 1750, "team": 3},
                 ],
             }
@@ -273,12 +273,12 @@ async def main():
             by_t = {it["t"]: it for it in res["items"]}
 
             # Excused moments must NOT be listed (including core miss at 800 < 20:00).
-            for clean_t in (300, 500, 700, 800, 900, 1100, 1150, 1600, 1800):
+            for clean_t in (300, 500, 700, 800, 900, 1100, 1150, 1600, 1700, 1800):
                 assert clean_t not in by_t, f"excused moment {clean_t} leaked: {by_t.get(clean_t)}"
 
-            # Exact 4 expected timed mistakes: 1300 (merged), 1340 (again), 1500 (miss), 1700 (idle_ult).
-            assert set(by_t.keys()) == {1300, 1340, 1500, 1700}, set(by_t.keys())
-            assert set(by_t[1300]["tags"]) == {"save", "ult", "outnumbered", "blind"}, by_t[1300]["tags"]
+            # Exact 3 expected timed mistakes: 1300 (merged), 1340 (again), 1500 (miss).
+            assert set(by_t.keys()) == {1300, 1340, 1500}, set(by_t.keys())
+            assert set(by_t[1300]["tags"]) == {"save", "outnumbered", "blind"}, by_t[1300]["tags"]
             assert not any("1600" in f for f in by_t[1300]["facts"]), by_t[1300]["facts"]
             assert sum(1 for tip in by_t[1300]["fix"] if "тёмную зону" in tip or "без команды" in tip) == 1, by_t[1300]["fix"]
             assert by_t[1340]["tags"] == ["again"], by_t[1340]["tags"]
@@ -287,8 +287,6 @@ async def main():
             assert any("ТП был готов" in f for f in by_t[1500]["facts"]), by_t[1500]["facts"]
             assert any("тыс." in f for f in by_t[1500]["facts"]), by_t[1500]["facts"]
             assert any("-2\u00a0200 золота в драке" in c for c in by_t[1500]["cost"]), by_t[1500]["cost"]
-            assert by_t[1700]["tags"] == ["idle_ult"], by_t[1700]["tags"]
-            assert any("-3\u00a0500 золота в драке" in c for c in by_t[1700]["cost"]), by_t[1700]["cost"]
 
             # 3. Support miss cutoff: < 10:00 skipped, >= 10:00 reported.
             k_sup = "2002-4"
@@ -543,11 +541,6 @@ async def main():
             # No double-counted buildings: tower3 at 1355 belongs ONLY to 1340 (latest), NOT 1300!
             assert any("T3 мид" in c for c in by_t[1340]["cost"]), by_t[1340]["cost"]
             assert not any("T3 мид" in c for c in by_t[1300]["cost"]), by_t[1300]["cost"]
-            assert any("Рошана" in c for c in by_t[1700]["cost"]), by_t[1700]["cost"]
-
-            # Ranking: 1700 (key fight + Roshan + -3500g + late) must be #1.
-            assert res["items"][0]["t"] == 1700, [(it["t"], it["score"]) for it in res["items"]]
-
             # Build entry from odd_items.
             assert res["build"] and res["build"]["items"][0]["name"] == "Dagon"
 
@@ -562,7 +555,7 @@ async def main():
                 assert (await c.get("/mistakes?key=bad")).status_code == 400
                 r_ok = await c.get(f"/mistakes?key={key}")
                 assert r_ok.status_code == 200 and r_ok.json()["available"] is True
-                assert len(r_ok.json()["items"]) == 4
+                assert len(r_ok.json()["items"]) == 3
 
         finally:
             replay.DATA = orig_data

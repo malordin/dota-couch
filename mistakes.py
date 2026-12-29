@@ -37,7 +37,7 @@ from mistakes_detectors import (
 )
 from replay import DATA, HARD, frame, open_timeline, store
 
-CACHE_VER = 5
+CACHE_VER = 6
 
 MACRO_TAGS = frozenset({
     "late_join",
@@ -52,7 +52,7 @@ MACRO_TAGS = frozenset({
     "again",
     "miss",
 })
-MICRO_TAGS = frozenset({"save", "ult", "idle_ult"})
+MICRO_TAGS = frozenset({"save"})
 
 
 @dataclass
@@ -127,7 +127,7 @@ def _scope_summary(items, scope):
     order = (
         ("late_join", "pointless_fight", "base", "farm_gap", "lane", "outnumbered", "blind", "miss", "no_convert", "again", "wards")
         if scope == "macro"
-        else ("save", "ult", "idle_ult")
+        else ("save",)
     )
     top_tag, top_n = max(counts.items(), key=lambda kv: (kv[1], -order.index(kv[0]) if kv[0] in order else -99))
     if top_n >= 2:
@@ -135,11 +135,9 @@ def _scope_summary(items, scope):
         phrases = {
             "outnumbered": f"в {top_n} из {total} {mom} тебя ловят одного или в меньшинстве",
             "save": f"в {top_n} из {total} {mom} умираешь с готовым сейвом",
-            "ult": f"в {top_n} из {total} {mom} умираешь с готовым ультом",
             "blind": f"в {top_n} из {total} {mom} выходишь вслепую без своих рядом",
             "again": f"{top_n} {_plural_ru(top_n, 'раз', 'раза', 'раз')} умирал снова меньше чем через две минуты",
             "miss": f"пропустил {top_n} {_plural_ru(top_n, 'проигранную драку', 'проигранные драки', 'проигранных драк')}, оставшись далеко от команды",
-            "idle_ult": f"в {top_n} {_plural_ru(top_n, 'проигранной драке', 'проигранных драках', 'проигранных драках')} выжил с готовым ультом",
             "late_join": f"{top_n} {_plural_ru(top_n, 'раз', 'раза', 'раз')} лез в уже проигранный файт",
             "pointless_fight": f"{top_n} {_plural_ru(top_n, 'раз', 'раза', 'раз')} ввязался в драку на чужой половине без объекта",
             "farm_gap": f"{top_n} {_plural_ru(top_n, 'раз', 'раза', 'раз')} проседал по фарму на несколько минут",
@@ -388,12 +386,10 @@ def _build_context(report, match, txt_path, idx):
     # Same role rule as web/lib/verdict.ts: the two lowest net worth heroes of the team are supports.
     my_nw = int(me_rep.get("net_worth") or 0)
     is_core = sum(1 for s in my_slots if int(players[s].get("net_worth") or 0) < my_nw) >= 2
-    obs_placed = int(
-        me_rep.get("obs_placed")
-        if me_rep.get("obs_placed") is not None
-        else (me_m.get("obs_placed") if me_m.get("obs_placed") is not None else len(me_m.get("obs_log") or []))
-    )
-    is_farming_core = is_core and obs_placed < 3
+    # Three wards mark a support that farmed well, but never a mid: they have no partner to be.
+    obs_placed = me_rep.get("obs_placed")
+    obs_placed = me_m.get("obs_placed") if obs_placed is None else obs_placed
+    is_farming_core = is_core and (me_m.get("lane_role") == 2 or int(obs_placed or len(me_m.get("obs_log") or [])) < 3)
     miss_min_t = 1200 if is_core else 600
     farm_gpm = _compute_farm_gpm(me_m, duration)
 
@@ -560,7 +556,7 @@ def _rank_mistakes(raw, duration):
             + 400 * len(r["died_after"])
             + (2000 if r["in_key_fight"] else 0)
             + 400 * len(r["tags"])
-            + (300 if set(r["tags"]) & {"save", "ult", "miss", "idle_ult"} else 0)
+            + (300 if set(r["tags"]) & {"save", "miss"} else 0)
         )
         late = 1.0 + min(duration or 2400, max(0, r["t"])) / 1800.0
         rank = int(round(base * late))
@@ -613,8 +609,6 @@ def _build_habits(items, matched_saves_all):
             rep = "outnumbered" in all_tags
         elif hid == "again":
             rep = "again" in all_tags
-        elif hid == "ult":
-            rep = "ult" in all_tags or "idle_ult" in all_tags
         elif hid.startswith("save:"):
             rep = hid.split(":", 1)[1] in matched_saves_all
         else:

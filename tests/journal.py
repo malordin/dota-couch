@@ -1,4 +1,4 @@
-"""The match journal: who held the ultimate when they died. Run in the app image:
+"""The match journal: deaths, casts and what the coach is told. Run in the app image:
 
 docker run --rm -v ./tests:/app/tests:ro <image> python -B tests/journal.py
 """
@@ -39,11 +39,8 @@ def play(*ticks):
 
 
 assert play(*({"clock": c} for c in range(10, 15)), {"clock": 15, "alive": False}) == [
-    {"clock": 15, "kind": "death", "ults": ["beastmaster_primal_roar"]}
-], "a ready button held for seconds is remembered"
-assert play(*({"clock": c, "stunned": True} for c in range(10, 15)), {"clock": 15, "alive": False}) == [
-    {"clock": 15, "kind": "death", "ults": []}
-], "no blame while stunned"
+    {"clock": 15, "kind": "death"}
+], "a ready ultimate is no mistake: it may be kept for a better fight"
 assert play({"clock": 10}, {"clock": 11, "cooldown": 80}, {"clock": 14, "cooldown": 77}, {"clock": 15, "alive": False})[
     0
 ] == {"clock": 11, "kind": "cast", "name": "beastmaster_primal_roar"}, "a cooldown starting is a cast"
@@ -62,14 +59,6 @@ assert chat.CITED.sub(
     lambda found: found[1] or "", "Работает. ([liquipedia.net](https://liquipedia.net/dota2/Root?a=1)) Бери [Force Staff](https://x.y/z)."
 ) == "Работает. Бери Force Staff."
 
-# An ultimate kept ready is said with how long; a stun does not restart the count, a press ends it.
-play({"clock": 100}, {"clock": 140, "stunned": True}, {"clock": 170})
-gsi.game.update(state=gsi.summarize(payload(170)), received=time.time())
-assert "готов и не нажат уже 1 мин 10 с" in gsi.unpressed(), gsi.unpressed()
-play({"clock": 100}, {"clock": 170, "cooldown": 90})
-assert gsi.unpressed() == "", "pressed: nothing is waiting"
-gsi.game.update(state=None, received=0.0)
-
 # Blink pressed to jump in, death four seconds later: it was ready before that, but it was used.
 ticks = [payload(c) for c in range(20, 26)] + [payload(26, alive=False)]
 for tick, cooldown in zip(ticks, [0, 0, 0, 11, 10, 9, 8]):
@@ -81,12 +70,7 @@ for tick in ticks:
     new = gsi.summarize(tick)
     gsi.track(old, new)
     old = new
-assert [e for e in gsi.journal["events"] if e["kind"] == "death"] == [{"clock": 26, "kind": "death", "ults": []}], "a used Blink is not a missed one"
-
-live.dota.cooldown = lambda key: 5
-assert play(*({"clock": c} for c in range(10, 15)), {"clock": 15, "alive": False}) == [
-    {"clock": 15, "kind": "death", "ults": []}
-], "a trap that is always ready is nobody's missed chance"
+assert [e for e in gsi.journal["events"] if e["kind"] == "death"] == [{"clock": 26, "kind": "death"}], "a used Blink is not a missed one"
 
 (live.DATA / "1.live").unlink(missing_ok=True)
 gsi.archive("1", [{"role": "user", "text": "что дальше", "clock": 15}])
@@ -228,9 +212,14 @@ dota.items = lambda: {"manta": manta, "dust": {"dname": "Dust of Appearance", "c
 dota.neutrals = lambda: []
 assert "[даёт обычное развеивание]" in dota._build_catalog() and "[эффект снимается развеиванием]" in dota._build_catalog()
 assert "(из yasha, Dust of Appearance, рецепт 100)" in dota._build_catalog(), "recipes come from the current patch"
+assert "xxxx" not in dota._build_catalog(), "no effects in the list of every item: it drowned the match"
+assert dota.describe({"Manta Style", "Blink Dagger"}).count("\n") == 1 and "Manta Style: x" in dota.describe({"Manta Style"})
+assert dota.describe(set()) == ""
 
 # Windrun went unnoticed until the player bought the answer himself: the facts name who makes attacks miss.
-dota.opendota = lambda name, *_: {"npc_dota_hero_windrunner": {"abilities": ["windrunner_windrun", "clinkz_strafe"]}}
+upgrade = {"hero_name": "npc_dota_hero_windrunner", "shard_new_skill": False, "shard_skill_name": "Windrun"}
+kit = {"npc_dota_hero_windrunner": {"abilities": ["windrunner_windrun", "clinkz_strafe"]}}
+dota.opendota = lambda name, *_: [upgrade] if name == "aghs_desc.json" else kit
 dota.abilities = lambda: {
     "windrunner_windrun": {"dname": "Windrun", "attrib": [{"key": "evasion_pct_tooltip", "value": "100%"}]},
     "clinkz_strafe": {"dname": "Strafe", "attrib": [{"key": "blind_pct", "value": "0"}]},
@@ -239,11 +228,15 @@ dota.heroes = lambda: {"21": {"name": "npc_dota_hero_windrunner", "localized_nam
 gsi.journal.update(match="7", seen=time.time(), side="dire",
                    heroes={"npc_dota_hero_windrunner": 2, "npc_dota_hero_sniper": 3})
 assert live.evasive().endswith(": Windranger (Windrun)"), live.evasive()
+# An ability the hero only gets from a Shard is not there to miss against: Ring Master's Spotlight.
+upgrade["shard_new_skill"] = True
+assert live.evasive() == "", live.evasive()
+upgrade["shard_new_skill"] = False
 # Phantom Lancer's evasion lasts for the dash only: the coach sent the player for Monkey King Bar all game.
 dota.opendota = lambda name, *_: {"npc_dota_hero_windrunner": {"abilities": ["phantom_lancer_phantom_edge"]}}
 dota.abilities = lambda: {"phantom_lancer_phantom_edge": {"dname": "Phantom Rush", "attrib": [{"key": "evasion", "value": ["20%"]}]}}
 assert live.evasive() == "", live.evasive()
-dota.opendota = lambda name, *_: {"npc_dota_hero_windrunner": {"abilities": ["windrunner_windrun"]}}
+dota.opendota = lambda name, *_: [] if name == "aghs_desc.json" else {"npc_dota_hero_windrunner": {"abilities": ["windrunner_windrun"]}}
 dota.abilities = lambda: {"windrunner_windrun": {"dname": "Windrun", "attrib": [{"key": "evasion_pct_tooltip", "value": "100%"}]}}
 dota.items = lambda: {"radiance": {"dname": "Radiance", "cost": 4700, "attrib": [{"key": "evasion", "value": "25"}]}}
 gsi.journal["gear"] = {"npc_dota_hero_windrunner": {"items": "Radiance, Phase Boots"}}
@@ -262,14 +255,6 @@ assert (gsi.summarize(tick)["items"], gsi.summarize(tick)["backpack"]) == (["ite
 old = {**gsi.summarize(payload(100)), "items": ["item_aegis"]}
 assert not gsi.died(old, {**old, "alive": False}), "the Aegis"
 assert gsi.died(old, {**old, "alive": False, "deaths": 1}), "a real death with the Aegis still in the slot"
-
-# A short ultimate is also the way out: holding it is no mistake.
-play({"clock": 100}, {"clock": 170})
-gsi.game.update(state=gsi.summarize(payload(170)), received=time.time())
-dota.cooldown = lambda key: 30
-assert gsi.unpressed() == ""
-dota.cooldown = lambda key: 90
-gsi.game.clear()
 
 # One T4 of two is not an open throne, and an open one with three of them dead is where the game ends.
 gsi.journal.update(match="8", events=[], seen=time.time(), side="dire", heroes={}, news=None)

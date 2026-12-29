@@ -3,9 +3,8 @@ import { motion } from "motion/react";
 import { useEffect, useMemo, useState } from "react";
 import { request, type MistakeItem, type MistakeSupport, type MistakesData } from "@/lib/api";
 import { fmt, tm } from "@/lib/format";
-import { parseReview, type MistakeNote } from "@/lib/review";
+import { parseReview } from "@/lib/review";
 import FightReview, { useMatchChat, type ChatState } from "./FightReview";
-import Rich from "./Rich";
 import { Icon, Timed } from "./ui";
 
 type Props = {
@@ -17,13 +16,11 @@ type Props = {
 function MistakeCard({
   k,
   item,
-  note,
   chat,
   open,
 }: {
   k: string;
   item: MistakeItem;
-  note?: MistakeNote;
   chat: ChatState | null;
   open: (t: number, until?: number) => void;
 }) {
@@ -71,32 +68,9 @@ function MistakeCard({
         </div>
       )}
 
-      {note ? (
-        <p className="border-t border-line pt-3 text-[14px] leading-relaxed [overflow-wrap:anywhere]">
-          <Rich text={note.text} open={open} />
-        </p>
-      ) : (
-        <div className="grid gap-2 border-t border-line pt-3">
-          {item.fix.length > 0 && (
-            <ul className="grid gap-1 text-[14px] text-dim">
-              {item.fix.map((tip, i) => (
-                <li key={i} className="min-w-0 [overflow-wrap:anywhere]">
-                  {tip}
-                </li>
-              ))}
-            </ul>
-          )}
-          <FightReview
-            k={k}
-            from={chatFrom}
-            to={chatTo}
-            open={open}
-            label={item.is_fight ? "драку" : "момент"}
-            subtle
-            chat={chat}
-          />
-        </div>
-      )}
+      <div className="grid gap-2 border-t border-line pt-3">
+        <FightReview k={k} from={chatFrom} to={chatTo} open={open} label={item.is_fight ? "драку" : "момент"} subtle chat={chat} />
+      </div>
     </motion.article>
   );
 }
@@ -105,14 +79,12 @@ function MistakeSection({
   title,
   k,
   items,
-  noteFor,
   chat,
   open,
 }: {
   title: string;
   k: string;
   items: MistakeItem[];
-  noteFor: (t: number) => MistakeNote | undefined;
   chat: ChatState | null;
   open: (t: number, until?: number) => void;
 }) {
@@ -124,7 +96,7 @@ function MistakeSection({
     <section className="grid gap-3" aria-label={title}>
       <h2 className="text-lg font-bold tracking-tight">{title}</h2>
       {top.map((item, i) => (
-        <MistakeCard key={`${item.t}-${i}`} k={k} item={item} note={noteFor(item.t)} chat={chat} open={open} />
+        <MistakeCard key={`${item.t}-${i}`} k={k} item={item} chat={chat} open={open} />
       ))}
       {rest.length > 0 && (
         <div className="grid gap-3">
@@ -138,7 +110,7 @@ function MistakeSection({
           </button>
           {more &&
             rest.map((item, i) => (
-              <MistakeCard key={`rest-${item.t}-${i}`} k={k} item={item} note={noteFor(item.t)} chat={chat} open={open} />
+              <MistakeCard key={`rest-${item.t}-${i}`} k={k} item={item} chat={chat} open={open} />
             ))}
         </div>
       )}
@@ -205,11 +177,12 @@ export default function Mistakes({ k, review, open }: Props) {
     };
   }, [k]);
 
-  const notes = useMemo(() => (review ? parseReview(review).mistakes : []), [review]);
-  const noteFor = (t: number) => notes.find((n) => Math.abs(n.t - t) <= 5);
+  const told = useMemo(() => (review ? parseReview(review) : null), [review]);
+  const notes = told?.mistakes ?? [];
+  // The coach picks and explains the mistakes; what the rules found alone is only for a match without a review.
+  const coached = notes.length > 0;
   const items = data?.available ? (data.items ?? []) : [];
-  const needsChat = items.some((it) => !noteFor(it.t));
-  const chat = useMatchChat(k, needsChat);
+  const chat = useMatchChat(k, !coached && items.length > 0);
 
   if (error) {
     return <section className="card p-5 text-[15px] text-bad">{error}</section>;
@@ -239,7 +212,44 @@ export default function Mistakes({ k, review, open }: Props) {
   return (
     <div id="mistakes" className="grid gap-5">
       {data.support && <Support data={data.support} open={open} />}
-      {!items.length && !build ? (
+      {coached && told && (
+        <>
+          {told.lessons.length > 0 && (
+            <section className="card p-4 sm:p-5">
+              <h2 className="mb-2 font-semibold text-accent">Что выучить на следующую игру</h2>
+              <ol className="grid list-decimal gap-2 pl-5 text-[15px] leading-relaxed">
+                {told.lessons.map((lesson, i) => (
+                  <li key={i}>
+                    <Timed text={lesson} open={open} />
+                  </li>
+                ))}
+              </ol>
+            </section>
+          )}
+          <section className="grid gap-3" aria-label="Где ты ошибся и что было надо">
+            <h2 className="text-lg font-bold tracking-tight">Где ты ошибся и что было надо</h2>
+            {notes.map((n, i) => (
+              <article key={`${n.t}-${i}`} className="card grid min-w-0 gap-2 border-l-4 border-l-bad p-4 sm:p-5">
+                <button
+                  type="button"
+                  className="flex w-fit items-center gap-2 font-mono text-[15px] font-bold text-accent"
+                  onClick={() => open(Math.max(0, n.t - 10), n.t + 3)}
+                  aria-label={`Смотреть момент ${n.time}`}
+                >
+                  <span className="grid h-8 w-8 place-items-center rounded-full bg-accent-soft">
+                    <Icon name="play" size={13} fill />
+                  </span>
+                  {n.time}
+                </button>
+                <p className="text-[14px] leading-relaxed [overflow-wrap:anywhere]">
+                  <Timed text={n.text} open={open} />
+                </p>
+              </article>
+            ))}
+          </section>
+        </>
+      )}
+      {!coached && !items.length && !build ? (
         <section className="card p-5 text-[15px]">
           <p className="font-semibold">Доказанных ошибок не нашлось</p>
           <p className="mt-1 text-[14px] text-dim">
@@ -249,7 +259,13 @@ export default function Mistakes({ k, review, open }: Props) {
         </section>
       ) : (
         <>
-          {data.summary && (
+          {!coached && (
+            <p className="text-[14px] text-dim">
+              Это только то, что нашлось по правилам. Нажми «Разобрать игру» на вкладке разбора: тренер объяснит ошибки и
+              что делать вместо них.
+            </p>
+          )}
+          {!coached && data.summary && (
             <section className="card p-4 sm:p-5">
               <p className="text-[16px] font-bold [overflow-wrap:anywhere]">
                 <Timed text={data.summary} open={open} />
@@ -257,8 +273,12 @@ export default function Mistakes({ k, review, open }: Props) {
             </section>
           )}
 
-          <MistakeSection key={k + "-macro"} title="Решения (макро)" k={k} items={macro} noteFor={noteFor} chat={chat} open={open} />
-          <MistakeSection key={k + "-micro"} title="Кнопки (микро)" k={k} items={micro} noteFor={noteFor} chat={chat} open={open} />
+          {!coached && (
+            <>
+              <MistakeSection key={k + "-macro"} title="Решения (макро)" k={k} items={macro} chat={chat} open={open} />
+              <MistakeSection key={k + "-micro"} title="Кнопки (микро)" k={k} items={micro} chat={chat} open={open} />
+            </>
+          )}
 
           {build && build.items.length > 0 && (
             <section className="card grid gap-2 p-4 sm:p-5">

@@ -96,6 +96,23 @@ export default function Review({ k, D, status, open, analyze, settings }: Props)
         </motion.section>
       )}
 
+      {review && review.lessons.length > 0 && (
+        <motion.section
+          id="lessons"
+          variants={item}
+          className="card border-transparent bg-[linear-gradient(140deg,var(--accent-soft),transparent_70%)] p-5 ring-1 ring-accent/40"
+        >
+          <h2 className="mb-2 font-semibold text-accent">Что выучить на следующую игру</h2>
+          <ol className="grid max-w-[74ch] list-decimal gap-2 pl-5 leading-relaxed">
+            {review.lessons.map((lesson, i) => (
+              <li key={i}>
+                <Timed text={lesson} open={open} score={D.score} />
+              </li>
+            ))}
+          </ol>
+        </motion.section>
+      )}
+
       {review?.exercise && (
         <motion.section
           variants={item}
@@ -110,7 +127,15 @@ export default function Review({ k, D, status, open, analyze, settings }: Props)
 
       {review ? (
         <motion.section variants={item} className="card p-5">
-          <h2 className="mb-2 font-semibold">Как шла игра</h2>
+          <h2 className="mb-2 font-semibold">{review.topics.length ? "Разбор" : "Как шла игра"}</h2>
+          {review.topics.map((topic, i) => (
+            <article key={i} className="topic border-t border-line py-3 first-of-type:border-0">
+              <h3 className="mb-1 font-bold">{topic.title}</h3>
+              <p className="max-w-[74ch] text-[15px] leading-relaxed">
+                <Timed text={topic.text} open={open} score={D.score} />
+              </p>
+            </article>
+          ))}
           {extra.length > 0 && (
             <div className="mb-3 grid gap-2.5 border-b border-line pb-3">
               {extra.map((p, i) => (
@@ -142,7 +167,7 @@ export default function Review({ k, D, status, open, analyze, settings }: Props)
                 </p>
               </motion.article>
             ))}
-            {!review.moments.length && !extra.length && (
+            {!review.moments.length && !extra.length && !review.topics.length && (
               <p className="py-3 text-dim">В разборе нет эпизодов с таймингами.</p>
             )}
           </motion.div>

@@ -252,18 +252,13 @@ def _entered_by_choice(seen, idx, my_slots, enemy_slots, ps, st, dt):
     return None
 
 
-def _death_title(tags, ready_saves, ready_ult_name, enemies, allies, killer):
+def _death_title(tags, ready_saves, enemies, allies, killer):
     if "late_join" in tags:
         return "Полез в проигранный файт"
     if "pointless_fight" in tags:
         return "Дрался ни за что"
-    names = [*ready_saves, *([ready_ult_name] if ready_ult_name else [])]
-    if "save" in tags and "ult" in tags:
-        return f"Умер, не нажав {_join_ru(names)}"
     if "save" in tags:
         return f"Умер с готовым {_join_ru(ready_saves)}"
-    if "ult" in tags:
-        return f"Умер с готовым {ready_ult_name}"
     if "blind" in tags and "outnumbered" in tags:
         return f"Поймали вслепую одного против {enemies}"
     if "outnumbered" in tags:
@@ -445,27 +440,18 @@ def _check_blind_death(ctx, t, killer, around, me, enemies, eff_allies, tags, fa
             fix.append(f"Не выходи в тёмную зону без обзора на {killer} и без союзников рядом.")
 
 
-def _ready_buttons_before_death(before, spells):
-    ult_cls = next((x["ult"] for x in reversed(before) if x["ult"]), None)
-    ult_active = _is_active_ult(ult_cls, spells)
+def _ready_saves_before_death(before):
     ready = []
-    for name in [*habits.SAVES, *([ult_cls] if ult_active else [])]:
+    for name in habits.SAVES:
         states = [x["buttons"][name][0] for x in before if name in x["buttons"]]
-        if not states:
-            continue
         if states.count("possible") >= 2 and "cd" not in states[states.index("possible") :]:
             ready.append(name)
-
-    ready_saves_cls = [n for n in ready if n in habits.SAVES]
-    ready_saves = [_save_display(n) for n in ready_saves_cls]
-    ready_ult_cls = ult_cls if (ult_active and ult_cls in ready) else None
-    ready_ult_name = _ult_display(ready_ult_cls, spells) if ready_ult_cls else None
     stunned = sum(bool(set(x["flags"]) & HARD) for x in before)
-    return ready_saves_cls, ready_saves, ready_ult_name, stunned
+    return ready, [_save_display(n) for n in ready], stunned
 
 
 def detect_deaths(ctx):
-    """Detects death-based mistakes (save, ult, outnumbered, again, blind, late_join, pointless_fight)."""
+    """Detects death-based mistakes (save, outnumbered, again, blind, late_join, pointless_fight)."""
     tf_choice_by_death = _detect_tf_choices(ctx)
     raw = []
     matched_saves_all = set()
@@ -507,7 +493,7 @@ def detect_deaths(ctx):
         )
         eff_allies = allies + dead_allies_near
 
-        ready_saves_cls, ready_saves, ready_ult_name, stunned = _ready_buttons_before_death(before, ctx.spells)
+        ready_saves_cls, ready_saves, stunned = _ready_saves_before_death(before)
 
         tags = []
         facts = []
@@ -524,11 +510,6 @@ def detect_deaths(ctx):
             matched_saves_all.update(ready_saves_cls)
             facts.append(f"Перед смертью был готов и не нажат {_join_ru(ready_saves)} (рядом врагов: {enemies})")
             fix.append(f"Прожми {_join_ru(ready_saves)} сразу при контакте, до того как поймаешь контроль.")
-
-        if ready_ult_name and (enemies >= 2 or cur_tfs):
-            tags.append("ult")
-            facts.append(f"Ульт {ready_ult_name} был готов и не нажат (рядом врагов: {enemies})")
-            fix.append(f"Отдай {ready_ult_name} раньше, пока не получил контроль или фокус.")
 
         if (enemies >= 2 and eff_allies == 0) or (enemies - eff_allies >= 3):
             tags.append("outnumbered")
@@ -586,7 +567,7 @@ def detect_deaths(ctx):
                 is_range=False,
                 in_key_fight=in_kf,
                 tags=tags,
-                title=_death_title(tags, ready_saves, ready_ult_name, enemies, eff_allies, killer),
+                title=_death_title(tags, ready_saves, enemies, eff_allies, killer),
                 facts=facts,
                 fix=list(dict.fromkeys(fix)),
                 died_after=died_after,
@@ -605,7 +586,7 @@ def detect_deaths(ctx):
 
 
 def detect_lost_fights(ctx):
-    """Detects lost teamfight mistakes where the player survived (miss, idle_ult)."""
+    """Detects lost teamfight mistakes where the player survived (miss)."""
     raw = []
     my_hero_healing = int(ctx.me_rep.get("hero_healing") or 0)
     for _, tf, my_d, en_d in ctx.lost_tfs:
@@ -691,49 +672,6 @@ def detect_lost_fights(ctx):
             )
             continue
 
-        # idle_ult: participated and survived lost fight with active ult ready at start and never cast.
-        participated = dmg > 0 or (heal > 0 and my_hero_healing > 0) or min_dist <= 1800
-        ult_cls = f_start.get("ult")
-        if participated and _is_active_ult(ult_cls, ctx.spells):
-            ult_key, _ = _resolve_ability(ult_cls, ctx.spells)
-            start_state = (f_start["buttons"].get(ult_cls) or [None])[0]
-            states_during = [(fr["buttons"].get(ult_cls) or [None])[0] for fr in tf_frames if ult_cls in fr["buttons"]]
-            if (
-                start_state == "possible"
-                and ult_key not in ab_uses
-                and "cd" not in states_during
-                and states_during.count("possible") >= 2
-            ):
-                uname = _ult_display(ult_cls, ctx.spells)
-                raw.append(
-                    dict(
-                        kind="fight",
-                        t=st,
-                        win_start=st,
-                        win_end=en,
-                        from_t=st,
-                        until_t=en,
-                        is_fight=True,
-                        is_range=False,
-                        in_key_fight=in_kf,
-                        tags=["idle_ult"],
-                        title=f"Не нажал {uname} в проигранной драке",
-                        facts=[
-                            f"Команда проиграла драку {en_d}:{my_d}, ты участвовал (урон {_fmt_int(dmg)}) и выжил",
-                            f"Ульт {uname} был готов к началу драки и так и не пошёл на перезарядку",
-                        ],
-                        fix=[f"Не придерживай {uname} в ключевой драке: отдай его по первому фокусу или контр-инициации."],
-                        died_after=[],
-                        lead_before=None,
-                        lead_after=None,
-                        fight_gold=fight_gold,
-                        fight_score_text=f"проиграли драку {en_d}:{my_d}",
-                        extra_cost=[],
-                        extra_score=0,
-                        buildings=[],
-                        roshan=False,
-                    )
-                )
     return raw
 
 

@@ -3,6 +3,7 @@
 import asyncio
 from datetime import datetime
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -66,9 +67,31 @@ def enabled():
     return os.getenv("AGY", "").strip().lower() in ("1", "true", "yes")
 
 
+# ChatGPT ran out of its window: Gemini stands in until it resets, the choice made in the profile stays as it was.
+spent = {"until": 0.0}
+
+
+def ran_out(error):
+    """True when ChatGPT refused for its limit and Gemini can take the same question, as it then does until the reset."""
+    if "usage limit" not in str(error).lower() or not enabled() or not signed_in():
+        return False
+    now = time.time()
+    try:
+        from coach import read_limits  # coach imports this module
+
+        resets = [w["resetsAt"] for w in read_limits()["windows"] if w["used"] >= 100]
+    except Exception:
+        resets = []
+    spent["until"] = max((at for at in resets if at > now), default=now + 1800)
+    logging.getLogger("coach").warning("лимит ChatGPT кончился, ещё %d мин отвечает Gemini", (spent["until"] - now) // 60)
+    return True
+
+
 def provider():
     if not enabled():
         return "astra"
+    if time.time() < spent["until"]:
+        return "gemini"
     try:
         data = json.loads(STATE.read_text())
         if isinstance(data, dict) and data.get("provider") == "gemini":
@@ -507,6 +530,7 @@ async def model_route(req):
     if want == "gemini" and not ok:
         return JSONResponse({"error": "Сначала войди в Gemini на сервере"}, 409)
     store(STATE, {"provider": want})
+    spent["until"] = 0.0  # the player's own choice beats the stand-in
     return JSONResponse(
         {"provider": want, "signed_in": ok, "login_command": LOGIN_COMMAND},
         headers={"Cache-Control": "no-store"},

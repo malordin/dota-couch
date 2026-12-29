@@ -23,8 +23,9 @@ HOME = Path(os.getenv("PI_CODING_AGENT_DIR", "/codex/pi"))
 MODEL = os.getenv("COACH_MODEL", "openai-codex/gpt-6.3-astra")
 WEB_SEARCH = str(Path(__file__).parent / "pi-websearch.ts")
 SESSIONS = DATA / "chat"
-# How many exchanges of the conversation the model is shown.
-PAST = 12
+# How many exchanges of the conversation the model is shown. With twelve a wrong advice of the first minute came back
+# at the twenty sixth.
+PAST = 6
 # One answer at a time: every run costs memory here and plan limits at OpenAI.
 running = {}
 
@@ -153,7 +154,7 @@ def earlier(key):
     return (
         "\n\nРАНЬШЕ В ЭТОМ ЧАТЕ (вопросы игрока и твои ответы; суммы и таймеры в них устарели, сейчас верно только то, что выше)\n"
         # Old screenshot readings are long and out of date: only the last few exchanges keep theirs.
-        + transcript(messages, len(messages) - 6)
+        + transcript(messages, len(messages) - 4)
     )
 
 
@@ -213,9 +214,10 @@ def ask(prompt):
     """A background question in words. Raises when it fails, so the caller tries again later."""
     if agy.use_gemini():
         return agy.run_text(prompt, tools=(), timeout=180)
-    done = subprocess.run(
-        quick(), input=prompt, capture_output=True, text=True, timeout=180, cwd="/tmp", env=environment(), check=True
-    )
+    done = subprocess.run(quick(), input=prompt, capture_output=True, text=True, timeout=180, cwd="/tmp", env=environment())
+    if done.returncode and agy.ran_out(done.stderr):
+        return agy.run_text(prompt, tools=(), timeout=180)
+    done.check_returncode()
     return done.stdout
 
 
@@ -243,13 +245,16 @@ async def once(prompt, images):
                 process.kill()
                 await process.wait()
     if process.returncode:
-        log.warning("pi не прочитал картинку, код %s: %s", process.returncode, logs.redact(errors.decode(errors="replace")[-1500:]))
+        said = errors.decode(errors="replace")[-1500:]
+        if await run_in_threadpool(agy.ran_out, said):
+            return await agy.once(prompt, images)
+        log.warning("pi не прочитал картинку, код %s: %s", process.returncode, logs.redact(said))
         return ""
     return out.decode(errors="replace").strip()
 
 
 async def answer(
-    key, question, message, queue, guide=GUIDE, facts=None, options=MATCH_OPTIONS, images=(), look=None, saved=None, auto=False, match="", clock=None, tools=None
+    key, question, message, queue, guide=GUIDE, facts=None, options=MATCH_OPTIONS, images=(), look=None, saved=None, auto=False, match="", clock=None, tools=None, after=()
 ):
     """Runs to the end even if the browser goes away, then saves the exchange.
 
@@ -259,10 +264,16 @@ async def answer(
     """
     text, problem = "", ""
     use_gemini = agy.use_gemini()
+    as_asked = message
     started = time.monotonic()
     log.info("вопрос %s (%s, картинок %d, сам=%s): %r", key, agy.provider(), len(images), auto, question)
     try:
         with tempfile.TemporaryDirectory(prefix="agy-work-" if use_gemini else "tmp") as work:
+            # The facts are put together after the screenshots still being read: the player clicks the enemies and asks
+            # at once, and was answered with the items of ten minutes ago.
+            if after:
+                queue.put_nowait({"stage": "look"})
+                await asyncio.wait(after, timeout=20)
             ctx_text = await run_in_threadpool(facts or (lambda: context(key))) + earlier(key)
             if look and images:
                 queue.put_nowait({"stage": "look"})
@@ -338,6 +349,11 @@ async def answer(
                         log.warning("pi вышел с кодом %s: %s", process.returncode, logs.redact(tail))
         if problem or not text.strip():
             log.warning("ответа нет: %s", problem or "пустой")
+            if not use_gemini and await run_in_threadpool(agy.ran_out, problem):
+                # The same question again, from the start: the screenshots are read by the stand-in too.
+                return await answer(
+                    key, question, as_asked, queue, guide, facts, options, images, look, saved, auto, match, clock, tools
+                )
             raise ValueError()
         if key == "live":
             text = CITED.sub(lambda found: found[1] or "", text)

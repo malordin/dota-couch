@@ -133,6 +133,25 @@ assert.equal(parsed.mistakes[0].text, "Нажми Eul сразу при выхо
 assert.equal(parsed.mistakes[1].t, 12 * 60 + 2);
 assert.equal(parsed.exercise, "Следи за позицией без команды.");
 
+// Lessons and topics of the teaching review are told apart from the verdict and the key fights.
+const taught = parseReview(
+  [
+    "Проиграли линию.",
+    "УРОК. Стан бери на 2 уровне.",
+    "ПИКИ. Магнуса взяли раньше.",
+    "ЛИНИЯ: 37 против 52.",
+    "КАРТА. Бей вышку.",
+    "ОШИБКА 34:18. Ушёл в лес.",
+    "ФАЙТ 20:00-20:40. Хороший файт.",
+  ].join("\n\n"),
+);
+assert.deepEqual(taught.paragraphs, ["Проиграли линию."]);
+assert.deepEqual(taught.lessons, ["Стан бери на 2 уровне."]);
+assert.deepEqual(taught.topics.map((t) => t.title), ["Пики", "Линия", "Карта: что делать после линии"]);
+assert.equal(taught.topics[1].text, "37 против 52.");
+assert.equal(taught.mistakes.length, 1);
+assert.equal(taught.exercise, "");
+
 // Old reviews without ОШИБКА keep working.
 const oldParsed = parseReview("Выиграли.\n\n10:00-15:00. Снесли вышки.\n\nДержи темп.");
 assert.equal(oldParsed.mistakes.length, 0);

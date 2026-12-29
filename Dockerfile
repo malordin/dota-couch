@@ -53,7 +53,7 @@ RUN ln -s ../lib/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js
 RUN mkdir /codex /agy && chown 10001:10001 /codex /agy && chmod 700 /codex /agy
 ENV CODEX_HOME=/codex PI_CODING_AGENT_DIR=/codex/pi AGY_HOME=/agy AGY_CLI_DISABLE_AUTO_UPDATE=1 AGY_CLI_FORCE_FILE_TOKEN_STORAGE=1
 COPY --from=program /out /app/overlay
-COPY *.py pi-websearch.ts gsi.cfg ./
+COPY *.py pi-websearch.ts gsi.cfg etalon.json ./
 COPY --from=site /web/out ./web
 USER 10001:10001
 CMD ["python","-Bu","server.py"]

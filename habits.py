@@ -127,14 +127,6 @@ def count(matches):
         "{n} из {of} смертей меньше чем через две минуты после прошлой",
         "После смерти не возвращайся туда же: смени зону или иди к своим.",
     )
-    ults = {name for _, d in rows for name in d["has"] if name not in SAVES}
-    habit(
-        "ult",
-        [r for r in rows if set(r[1]["ready"]) & ults], [r for r in rows if set(r[1]["has"]) & ults], 0.25,
-        "Умираешь с готовым ультом",
-        "{n} из {of} смертей ульт был готов и не нажат, каток с этим: {games}",
-        "Враг уже на тебе: сначала ульт, потом всё остальное.",
-    )
     for name, (_, label) in SAVES.items():
         habit(
             "save:" + name,
@@ -190,7 +182,7 @@ def about(key):
     """The deaths of one match in words, for the review."""
     lines = []
     for d in facts_of(key) or []:
-        ready = ", ".join(map(shown, d["ready"]))
+        ready = ", ".join(shown(n) for n in d["ready"] if n in SAVES)
         lines.append(
             f"{d['t'] // 60}:{d['t'] % 60:02d} рядом своих {d['allies']}, врагов {d['enemies']}; "
             f"в стане {d['stunned']} с из последних 6"

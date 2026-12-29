@@ -10,6 +10,7 @@ import os
 import stat
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -343,6 +344,31 @@ async def main():
                 if ev and ev.get("error"):
                     errs.append(ev["error"])
             assert errs and "Gemini" in errs[0], errs
+
+            # ChatGPT out of its window: the same question goes to Gemini at once, and the choice stays ChatGPT.
+            (fake_bin / "pi").write_text(
+                "#!/bin/sh\ncat >/dev/null\necho '{\"type\":\"turn_end\",\"message\":{\"stopReason\":\"error\","
+                "\"errorMessage\":\"Codex error: The usage limit has been reached\"}}'\n"
+            )
+            state_file.write_text(json.dumps({"signed_in": True}))
+            model_state.write_text(json.dumps({"provider": "astra"}))
+            agy._auth_cache.update(at=0.0, ok=False)
+            coach.read_limits, real_limits = lambda: {"windows": [{"used": 100, "resetsAt": time.time() + 600}]}, coach.read_limits
+            q = asyncio.Queue()
+            await chat.answer("testspent", "что купить?", "что купить?", q, facts=lambda: "ФАКТЫ")
+            events = []
+            while not q.empty():
+                events.append(q.get_nowait())
+            assert any(e and e.get("text", "").startswith("Ответ от Gemini") for e in events), events
+            assert not any(e and e.get("error") for e in events), events
+            assert agy.provider() == "gemini" and 500 < agy.spent["until"] - time.time() <= 600
+            agy.spent["until"] = time.time() - 1
+            assert agy.provider() == "astra", "back by itself after the reset"
+            assert not agy.ran_out("pi: connection refused") and agy.provider() == "astra"
+            coach.read_limits = real_limits
+            (chat.DATA / "testspent.chat").unlink(missing_ok=True)
+            model_state.write_text(json.dumps({"provider": "gemini"}))
+            agy.spent["until"] = 0.0
 
             state_file.write_text(json.dumps({"signed_in": True, "fail_mode": "exit"}))
             coach.analyze("999002-0")

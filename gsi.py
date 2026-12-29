@@ -83,6 +83,8 @@ def summarize(data):
         if isinstance(a, dict) and a.get("name") and not a["name"].startswith(("plus_", "seasonal_")):
             level, cooldown = a.get("level", 0), a.get("cooldown", 0)
             kit[a["name"]] = {"level": level, "cooldown": cooldown}
+            if a.get("max_charges"):  # Pounce with a Scepter: the cooldown says nothing, the charges do
+                kit[a["name"]]["charges"] = a.get("charges", 0)
             if a.get("ultimate") and not a.get("passive"):
                 kit[a["name"]]["ultimate"] = True
                 kit[a["name"]]["ready"] = bool(level and not cooldown and a.get("can_cast"))
@@ -197,31 +199,18 @@ def track(old, new):
     if new["match"] != journal["match"]:
         journal.update(match=new["match"], events=[], side="", nick="", heroes={}, picked=[], gear={}, board=None, news=None)
         recent.clear()
-        idle.clear()
     if old and old["match"] != new["match"]:
         old = None
     clock, events, found = new["clock"], journal["events"], []
-    ready = [name for name, a in new["abilities"].items() if a.get("ready")]
-    # Only a press ends the waiting: a stun or a death does not.
-    for name, a in new["abilities"].items():
-        if a.get("cooldown") or not a.get("level"):
-            idle.pop(name, None)
-        elif name in ready and button(name):
-            idle.setdefault(name, clock)
     if old:
         if died(old, new):
-            moments = {at: (ults, items) for at, ults, items, _ in recent if 0 <= clock - at <= 6}
-            around = [near for at, _, _, near in recent if near and 0 <= clock - at <= 6]
+            moments = {at: items for at, items, _ in recent if 0 <= clock - at <= 6}
+            around = [near for at, _, near in recent if near and 0 <= clock - at <= 6]
             # Two free seconds with the button ready: a single one is not enough to blame anyone.
-            ults, items = (
-                [name for name, seconds in collections.Counter(x for m in moments.values() for x in m[n]).items()
-                 if seconds >= 2]
-                for n in (0, 1)
-            )
+            seconds = collections.Counter(x for items in moments.values() for x in items)
             # Ready some seconds ago but pressed before dying is not a missed button.
-            items = [x for x in items if x not in new["cooling"]]
-            ults = [x for x in ults if not new["abilities"].get(x, {}).get("cooldown")]
-            death = {"kind": "death", "ults": [name for name in ults if button(name)]}
+            items = [x for x, n in seconds.items() if n >= 2 and x not in new["cooling"]]
+            death = {"kind": "death"}
             if around:
                 death["enemies"], death["allies"] = (sorted(set().union(*(near[n] for near in around))) for n in (0, 1))
             if items:
@@ -247,8 +236,7 @@ def track(old, new):
     if clock > 0 and (last is None or clock - last >= 120):
         found.append({"kind": "score", "score": new["score"]})
     free = new["alive"] and not set(new["control"]) - {"silenced"}
-    recent.append((clock, ready if new["alive"] and not new["control"] else [], new["ready_items"] if free else [],
-                   new["near"] if new["alive"] else None))
+    recent.append((clock, new["ready_items"] if free else [], new["near"] if new["alive"] else None))
     if found:
         logging.getLogger("coach").info("журнал %s: %s:%02d %s", new["match"], clock // 60, clock % 60, found)
         events += [{"clock": clock, **e} for e in found]
@@ -332,9 +320,7 @@ def story():
     lines = []
     for e in journal["events"]:
         if e["kind"] == "death":
-            names = ", ".join(
-                [*map(dota.ability_name, e["ults"]), *(habits.ITEM_NAMES[x] for x in e.get("items", []))]
-            )
+            names = ", ".join(habits.ITEM_NAMES[x] for x in e.get("items", []))
             text = "умер" + (f", а {names} так и остался готов (перед смертью было время без контроля)" if names else "")
             if "enemies" in e:
                 text += f"; рядом перед смертью по миникарте: враги {heroes_in_words(e['enemies'])}, свои {heroes_in_words(e['allies'])}"
@@ -352,20 +338,6 @@ def story():
         sign, seconds = "-" if e["clock"] < 0 else "", abs(e["clock"])
         lines.append(f"{sign}{seconds // 60}:{seconds % 60:02d} {text}")
     return "Журнал этой катки из самой игры:\n" + "\n".join(lines) if lines else ""
-
-
-def unpressed():
-    """The ultimates that have been ready for a while, for the coach: the game itself says only "ready"."""
-    state, age = current()
-    if not state or age >= 45 or not state.get("alive"):
-        return ""
-    lines = [
-        f"{dota.ability_name(name)} готов и не нажат уже {waited // 60} мин {waited % 60} с"
-        for name, since in idle.items()
-        # Short ultimates are also kept as a way out (Shadow Dance): holding one is no mistake.
-        if (waited := state["clock"] - since) >= 45 and dota.cooldown(name) >= 45
-    ]
-    return "Ульт простаивает: " + "; ".join(lines) + "." if lines else ""
 
 
 def alert():
@@ -397,11 +369,7 @@ def alert():
     death = latest("death")
     if death and 0 <= clock - death["clock"] <= 60:
         parts, habit = [], None
-        if death["ults"]:
-            name = dota.ability_name(death["ults"][0])
-            parts.append(f"Умер, а {name} был готов. Когда враг уже на тебе, сначала ульт, потом всё остальное.")
-            habit = known.get("ult")
-        elif death.get("items"):
+        if death.get("items"):
             item = death["items"][0]
             parts.append(f"Умер с готовым {habits.ITEM_NAMES[item]}.")
             habit = next((h for h in told if h["id"].startswith("save:") and item == habits.SAVES[h["id"][5:]][0]), None)
@@ -595,12 +563,14 @@ def seen_on_map():
             "ГДЕ ВРАГИ (миникарта): " + ("; ".join(seen) or "никого не видно")
             + (f". Давно не видно: {', '.join(lost)}" if lost else "") + "."
         )
-        killed = map_now["kills"][-1][1] - map_now["kills"][0][1] if map_now["kills"] else 0
+        # About a respawn at this minute: half a minute early on, 100 s only in the late game. With 100 s all game long
+        # four enemies already back were still counted, and the coach called for Roshan.
+        window = min(100, max(30, state["clock"] // 30))
+        killed = kills_within(window)[0]
         if killed > 0:
             lines.append(
-                f"СВЕЖИЕ УБИЙСТВА: за последние 100 с наши убили врагов: {killed}. Кто из них ещё мёртв, игра не говорит: "
-                "позиция выше может быть позицией уже мёртвого, не пиши, что он там сейчас или идёт к нам. "
-                "Если убито трое и больше, это окно на постройки или Рошана."
+                f"СВЕЖИЕ УБИЙСТВА: за последние {window} с наши убили врагов: {killed}. Кто из них ещё мёртв, игра не "
+                "говорит: позиция выше может быть позицией уже мёртвого, не пиши, что он там сейчас или идёт к нам."
             )
     return "\n".join(lines)
 

@@ -34,15 +34,37 @@ MISS = re.compile("evasion|miss_chance|miss_rate|blind_pct")
 NOT_EVASION = {"phantom_lancer_phantom_edge", "snapfire_buckshot"}
 
 
+def upgrades(unit):
+    """{ability name: what it takes to have it} for the abilities only an Aghanim upgrade gives."""
+    return {
+        x[f"{kind}_skill_name"]: f"Aghanim's {kind.title()}"
+        for x in opendota("aghs_desc.json", "constants/aghs_desc", 7) if x["hero_name"] == unit
+        for kind in ("shard", "scepter") if x.get(f"{kind}_new_skill")
+    }
+
+
+def aghanim(unit):
+    """What the Scepter and the Shard give this hero: from memory the model called Slark's Scepter mobility."""
+    got = next((x for x in opendota("aghs_desc.json", "constants/aghs_desc", 7) if x["hero_name"] == unit), {})
+    lines = [
+        f"{kind.title()} ({got.get(f'{kind}_skill_name')}): {got[f'{kind}_desc']}"
+        for kind in ("scepter", "shard") if got.get(f"{kind}_desc")
+    ]
+    return "AGHANIM ТВОЕГО ГЕРОЯ:\n" + "\n".join(lines) if lines else ""
+
+
 def evasion(unit):
     """The hero's abilities that make attacks miss, told by the attribute names of the game constants."""
     kits, every = opendota("hero_abilities.json", "constants/hero_abilities", 7), abilities()
-    return [
+    found = [
         every[key].get("dname") or key
         for key in (kits.get(unit) or {}).get("abilities", [])
         if key not in NOT_EVASION and any(MISS.search(x.get("key", "")) and re.search("[1-9]", str(x.get("value")))
                                           for x in (every.get(key) or {}).get("attrib", []))
     ]
+    # Ring Master without a Shard has no Spotlight: the player was sent for Monkey King Bar against it.
+    later = upgrades(unit) if found else {}
+    return [name for name in found if name not in later]
 
 
 def evasive_items(gear):
@@ -250,11 +272,27 @@ def neutrals():
     return [name for name, _ in seen.most_common()]
 
 
+def describe(found):
+    """What these items do (by in-game name), leaving out bare parts: what they give is in their price."""
+    lines = {
+        x["dname"]: f"{x['dname']}: {' '.join(a.get('description', '') for a in x.get('abilities') or [])[:220]}".replace("\n", " ")
+        for x in items().values() if x.get("dname") in found and x.get("abilities") and (x.get("components") or not x.get("cost"))
+    }
+    return "ЧТО ДЕЛАЮТ ПРЕДМЕТЫ ЭТОЙ КАТКИ:\n" + "\n".join(lines[name] for name in sorted(lines)) if lines else ""
+
+
+# The constants keep items long removed from the game and mark none of them.
+GONE = {
+    "necronomicon", "necronomicon_2", "necronomicon_3", "wraith_pact", "stout_shield", "poor_mans_shield", "trident",
+    "tome_of_knowledge", "pocket_roshan", "courier", "flying_courier", "cheese", "refresher_shard", "famango",
+    "royale_with_cheese", "dagon_2", "dagon_3", "dagon_4", "dagon_5", "aghanims_shard_roshan", "ultimate_scepter_roshan",
+    "tango_single", "ward_observer",
+}
 _catalog = [0.0, ""]
 
 
 def catalog():
-    """Every item of the current patch with its effect, for the system prompt."""
+    """Every item of the current patch with its price and parts, for the system prompt."""
     # Rebuilt once in a quarter of an hour: it reads every stored match, and each question needs it.
     if time.time() - _catalog[0] > 900:
         _catalog[:] = time.time(), _build_catalog()
@@ -270,16 +308,17 @@ def _build_catalog():
         recipe = shop.get("recipe_" + name, {}).get("cost")
         return ", ".join(named + ([f"рецепт {recipe}"] if recipe else []))
 
-    # Late game items lose what matters in a short cut: that Abyssal Blade goes through BKB came after the 110th letter.
+    # No effects here: with them the list was 37 thousand letters, four fifths of everything the model was given, and
+    # the match drowned in it. What the items of this match do is told beside their owners, the rest by item_info.
     bought = sorted(
-        (x["dname"], x["cost"], effects(x, 280 if x["cost"] >= 2800 else 110) + dispel(x) + (f" (из {parts(name, x)})" if x.get("components") else ""))
+        (x["dname"], x["cost"], dispel(x) + (f" (из {parts(name, x)})" if x.get("components") else ""))
         for name, x in shop.items()
-        if x.get("cost") and x.get("dname") and not name.startswith("recipe")
+        if x.get("cost") and x.get("dname") and not name.startswith("recipe") and name not in GONE
     )
-    found = [(shop[n]["dname"], effects(shop[n], 130)) for n in neutrals() if shop.get(n, {}).get("dname")]
+    found = [(shop[n]["dname"], effects(shop[n], 260)) for n in neutrals() if shop.get(n, {}).get("dname")]
     return (
-        "Предметы текущего патча (цена, эффект):\n"
-        + "\n".join(f"{name} {cost}: {text}" for name, cost, text in bought)
+        "Предметы текущего патча, цены и из чего собираются (что делает предмет, проверяй через item_info):\n"
+        + "\n".join(f"{name} {cost}{text}" for name, cost, text in bought)
         + "\n\nНейтральные артефакты и зачарования (не покупаются: крафтятся из Madstone; "
         "игрок носит один артефакт и одно зачарование):\n"
         + "\n".join(f"{name}: {text}" for name, text in found)
@@ -309,6 +348,7 @@ def install(server):
         out = []
         for name in names[:10]:
             hero = find_hero(name)
+            later = upgrades(hero["name"])
             abilities = []
             for key in kits.get(hero["name"], {}).get("abilities", []):
                 a = every.get(key) or {}
@@ -316,6 +356,7 @@ def install(server):
                     abilities.append(
                         {
                             "name": a["dname"],
+                            **({"only_with": later[a["dname"]]} if a["dname"] in later else {}),
                             "damage": a.get("dmg_type"),
                             "pierces_bkb": a.get("bkbpierce"),
                             "dispellable": a.get("dispellable"),
